@@ -48,6 +48,8 @@ run = [
   ".raven/raven quint check odin/http/specs/http.qnt",
   "quint run odin/http/specs/http.qnt --invariant=safe --max-samples=1000 --max-steps=60 --seed=12345 --n-traces=100 --out-itf='.raven/http/trace-{seq}.itf.json'",
   "odin test odin/http -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -vet -define:HTTP_ITF_COUNT=100 -out:.raven/http-native",
+  "odin test odin/http -vet -keep-executable -define:HTTP_ITF_COUNT=1 -define:ODIN_TEST_NAMES=http.test_itf_replay_generated -out:.raven/itf-guard",
+  "python -B tests/replay/mutations.py",
 ]
 
 [tasks."build:tls"]
