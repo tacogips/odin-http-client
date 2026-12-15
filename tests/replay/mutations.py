@@ -38,7 +38,7 @@ def run():
         names = ("fixedStop", "chunkStop", "chunkSuccess", "oversized", "fixedOversized", "noBody")
         subprocess.run([
             "quint", "test", "tests/replay/streams.qnt", "--match", "Test$",
-            "--seed=12345", "--backend=typescript", "--out-itf", str(directory / "{test}.itf.json"),
+            "--seed=12345", "--backend=rust", "--out-itf", str(directory / "{test}.itf.json"),
         ], check=True, timeout=90)
         for name in names:
             trace = json.loads((directory / f"{name}Test.itf.json").read_text())

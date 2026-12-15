@@ -40,5 +40,8 @@ including the stopping slice, in `failure.committed`. A successful stream
 returns an owned head and a byte count with no buffered body. See
 [the external consumer](tests/consumer/main.odin) for both modes.
 
+[USAGE.md](USAGE.md) has complete examples: buffered and streaming calls,
+limits, exact lengths, signed requests and offline wire capture.
+
 For verification, initialize submodules and run `mise install` then
 `mise run test`. Verification artifacts are ignored under `.raven`.
