@@ -1,0 +1,64 @@
+{
+  "workflowId": "http-client",
+  "description": "General Odin HTTP client for Noko APIs and Soko signed storage",
+  "defaults": {
+    "nodeTimeoutMs": 3600000,
+    "maxLoopIterations": 3
+  },
+  "entryStepId": "design",
+  "nodes": [
+    {
+      "id": "design",
+      "nodeFile": "nodes/node-design.json"
+    },
+    {
+      "id": "design-review",
+      "nodeFile": "nodes/node-design-review.json"
+    },
+    {
+      "id": "implement",
+      "nodeFile": "nodes/node-implement.json"
+    },
+    {
+      "id": "review",
+      "nodeFile": "nodes/node-review.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "design",
+      "nodeId": "design",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "design-review"
+        }
+      ]
+    },
+    {
+      "id": "design-review",
+      "nodeId": "design-review",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "implement"
+        }
+      ]
+    },
+    {
+      "id": "implement",
+      "nodeId": "implement",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "review"
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "nodeId": "review",
+      "role": "worker"
+    }
+  ]
+}
