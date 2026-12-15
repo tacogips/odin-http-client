@@ -122,6 +122,35 @@ mk :: proc(e: Error, p: Phase, status: int = 0, committed: u64 = 0) -> Failure {
 	return Failure{err = e, phase = p, status = status, committed = committed}
 }
 
+// Hands one decoded slice to the stream callback and counts it. The whole
+// slice counts as delivered once the callback ran, even when it asks to stop.
+// Precedence: an expired budget before the call (nothing delivered) is
+// .Timeout; Stop is .Cancelled and wins over expiry; an unknown result is
+// .Invalid_Input; expiry after Continue is .Timeout with the slice counted.
+// A nil `conn` skips the clock checks (model replay).
+@(private)
+stream_deliver :: proc(
+	conn: ^Conn,
+	idle_deadline: i64,
+	cb: Stream_Proc,
+	user: rawptr,
+	payload: []u8,
+	count: ^u64,
+) -> Error {
+	if conn != nil && expired(conn, idle_deadline) { return .Timeout }
+	act := cb(user, payload)
+	count^ += u64(len(payload))
+	switch act {
+	case .Stop:
+		return .Cancelled
+	case .Continue:
+	case:
+		return .Invalid_Input
+	}
+	if conn != nil && expired(conn, idle_deadline) { return .Timeout }
+	return .None
+}
+
 // Runs one request/response over `conn`. `head_bytes` was built and validated
 // by build_request_head. One call equals one attempt: no retry, no redirect.
 exchange :: proc(
@@ -175,9 +204,7 @@ exchange :: proc(
 	phase := Phase.Head
 	idle_deadline: i64
 	decision: Decision
-	to_file := false
-	file_cap: u64
-	count: u64
+	count: u64 // payload bytes handed to the active sink, including a stopped slice
 	expected: Maybe(u64)
 	status := 0
 
@@ -209,6 +236,9 @@ exchange :: proc(
 				return {}, mk(dec.err, phase, status, count)
 			case .Head_Ready:
 				status = dec.head.status
+				// A head that arrives after the request budget never reaches
+				// the caller's decision.
+				if expired(conn, req_deadline) { return {}, mk(.Timeout, phase, status, 0) }
 				dl, dok := deadline_add(conn_now(conn), limits.idle)
 				if !dok { return {}, mk(.Invalid_Input, phase, status, 0) }
 				idle_deadline = dl
@@ -222,26 +252,33 @@ exchange :: proc(
 				} else {
 					decision = Decision{action = .Memory, limit = default_cap}
 				}
-				if decision.action == .Reject { return {}, mk(.Head_Rejected, phase, status, 0) }
-				cap := decision.limit
-				if decision.action == .File {
+				cap: u64
+				switch decision.action {
+				case .Reject:
+					return {}, mk(.Head_Rejected, phase, status, 0)
+				case .Memory:
+					cap = min(decision.limit, default_cap)
+				case .Stream:
+					if decision.stream == nil { return {}, mk(.Invalid_Input, phase, status, 0) }
+					cap = min(decision.limit, default_cap)
+				case .File:
 					if e := validate_region(decision.region, false); e != .None { return {}, mk(e, phase, status, 0) }
-					to_file = true
-					file_cap = decision.region.length
-					cap = min(cap, file_cap)
-				} else {
-					cap = min(cap, default_cap)
+					cap = min(decision.limit, decision.region.length)
+				case:
+					return {}, mk(.Invalid_Input, phase, status, 0)
 				}
+				// Callback time consumes the idle budget; it is not refreshed here.
+				if expired(conn, idle_deadline) { return {}, mk(.Timeout, phase, status, 0) }
 				expected = decision.expected
 				if exp, has := expected.?; has {
-					known := dec.plan.kind == .Fixed
-					length := dec.plan.length
-					if dec.plan.kind == .None && !dec.is_head && status != 304 { known = true; length = 0 }
+					if exp > cap { return {}, mk(.Limit, phase, status, 0) }
+					known := dec.plan.kind == .Fixed || (dec.plan.kind == .None && !dec.is_head && status != 304)
+					length := dec.plan.kind == .Fixed ? dec.plan.length : u64(0)
+					if known && length > cap { return {}, mk(.Limit, phase, status, 0) }
 					if known && length != exp { return {}, mk(.Length_Mismatch, phase, status, 0) }
-					if known && exp > cap { return {}, mk(.Limit, phase, status, 0) }
 				}
-				if e := decoder_begin_body(&dec, cap); e != .None { return {}, mk(e, phase, status, 0) }
-				if !to_file && dec.plan.kind == .Fixed {
+				if e := decoder_begin_body(&dec, cap, expected); e != .None { return {}, mk(e, phase, status, 0) }
+				if decision.action == .Memory && dec.plan.kind == .Fixed {
 					if dec.plan.length > u64(max(int)) { return {}, mk(.Limit, phase, status, 0) }
 					if rerr := reserve(&mem_buf, int(dec.plan.length)); rerr != nil {
 						return {}, mk(.Allocation, phase, status, 0)
@@ -250,18 +287,30 @@ exchange :: proc(
 				phase = .Body
 				gated = true
 			case .Data:
-				if to_file {
+				switch decision.action {
+				case .Stream:
+					// Cancellation, timeout and bad callback results end the
+					// exchange here: unread scratch is discarded, nothing more
+					// is read and the deferred cleanup closes the connection.
+					if e := stream_deliver(conn, idle_deadline, decision.stream, req.user, payload, &count); e != .None {
+						return {}, mk(e, phase, status, count)
+					}
+				case .File:
 					w, ok := pwrite_full(decision.region, count, payload)
 					count += u64(w)
 					if !ok { return {}, mk(.File_Io, phase, status, count) }
 					// A blocking file write cannot be interrupted: fail closed
 					// if it overran the idle budget instead of resetting it.
-					if conn_now(conn) >= idle_deadline { return {}, mk(.Timeout, phase, status, count) }
-				} else {
+					if expired(conn, idle_deadline) { return {}, mk(.Timeout, phase, status, count) }
+				case .Memory:
 					if _, aerr := append(&mem_buf, ..payload); aerr != nil {
 						return {}, mk(.Allocation, phase, status, count)
 					}
 					count += u64(len(payload))
+				case .Reject:
+					return {}, mk(.Invalid_Input, phase, status, count)
+				case:
+					return {}, mk(.Invalid_Input, phase, status, count)
 				}
 				dl, dok := deadline_add(conn_now(conn), limits.idle) // payload progress only
 				if !dok { return {}, mk(.Invalid_Input, phase, status, count) }
@@ -274,7 +323,7 @@ exchange :: proc(
 				resp.head = decoder_take_head(&dec)
 				resp.count = count
 				resp.allocator = allocator
-				if len(mem_buf) > 0 {
+				if decision.action == .Memory && len(mem_buf) > 0 {
 					// Exactly sized so response_destroy frees what was allocated.
 					body, berr := make([]u8, len(mem_buf), allocator)
 					if berr != nil {

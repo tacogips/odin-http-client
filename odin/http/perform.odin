@@ -33,7 +33,7 @@ perform_with :: proc(
 		if e := validate_region(s, true); e != .None { return {}, Failure{err = e, phase = .Validate} }
 	case []u8:
 	}
-	head_bytes, herr := build_request_head(r.method, &target, r.headers, body_len, allocator)
+	head_bytes, herr := build_request_head(r.method, &target, r.headers, body_len, allocator, r.auto_host)
 	if herr != .None { return {}, Failure{err = herr, phase = .Validate} }
 	defer delete(head_bytes, allocator)
 	if dialer.dial == nil { return {}, Failure{err = .Connect, phase = .Dial} }

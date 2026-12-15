@@ -161,6 +161,7 @@ Decoder :: struct {
 	head:           Head,
 	plan:           Body_Plan,
 	cap:            u64,
+	expected:       Maybe(u64), // exact decoded length the caller requires, if any
 	committed:      u64,
 	meta_limit:     u64,
 	meta_total:     u64,
@@ -215,9 +216,12 @@ fail :: proc(d: ^Decoder, e: Error) -> Step {
 
 // Leaves the Gate state once the caller accepted the head. `cap` is the
 // decoded byte limit. Declared fixed lengths above `cap` fail before delivery.
-decoder_begin_body :: proc(d: ^Decoder, cap: u64) -> Error {
+// `expected`, when set, bounds delivery separately from `cap`: the policy cap
+// always wins (.Limit), a known overrun past `expected` is .Length_Mismatch.
+decoder_begin_body :: proc(d: ^Decoder, cap: u64, expected: Maybe(u64) = nil) -> Error {
 	if d.phase != .Gate { return .Invalid_Input }
 	d.cap = cap
+	d.expected = expected
 	switch d.plan.kind {
 	case .None: d.phase = .Complete
 	case .Fixed:
@@ -256,6 +260,9 @@ feed_once :: proc(d: ^Decoder, input: []u8) -> (consumed: int, step: Step, data:
 		if n == 0 { return 0, .Need_More, nil }
 		c, ok := consume(d.cap, d.committed, n)
 		if !ok { return 0, fail(d, .Limit), nil }
+		if exp, has := d.expected.?; has {
+			if _, eok := consume(exp, d.committed, n); !eok { return 0, fail(d, .Length_Mismatch), nil }
+		}
 		d.committed = c
 		d.remaining -= n
 		if d.remaining == 0 { d.phase = .Complete }
@@ -265,6 +272,9 @@ feed_once :: proc(d: ^Decoder, input: []u8) -> (consumed: int, step: Step, data:
 		if n == 0 { return 0, .Need_More, nil }
 		c, ok := consume(d.cap, d.committed, n)
 		if !ok { return 0, fail(d, .Limit), nil }
+		if exp, has := d.expected.?; has {
+			if _, eok := consume(exp, d.committed, n); !eok { return 0, fail(d, .Length_Mismatch), nil }
+		}
 		d.committed = c
 		d.remaining -= n
 		if d.remaining == 0 { d.phase = .Chunk_Crlf; d.crlf_pos = 0 }
@@ -359,7 +369,11 @@ feed_chunk_size :: proc(d: ^Decoder, input: []u8) -> (consumed: int, step: Step,
 				clear(&d.line)
 				return consumed, .Continue, nil
 			}
+			// Whole-chunk admission: the policy cap outranks the expectation.
 			if d.committed > d.cap || size > d.cap - d.committed { return consumed, fail(d, .Limit), nil }
+			if exp, has := d.expected.?; has {
+				if d.committed > exp || size > exp - d.committed { return consumed, fail(d, .Length_Mismatch), nil }
+			}
 			d.remaining = size
 			d.phase = .Chunk_Data
 			return consumed, .Continue, nil

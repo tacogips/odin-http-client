@@ -35,4 +35,39 @@ main :: proc() {
 	defer http.response_destroy(&answer)
 	assert(answer.head.status == 200 && string(answer.body) == "東京")
 	assert(answer.count == 6 && string(resp.body) == "moved")
+	stream_case(authority, true)
+	stream_case(authority, false)
+}
+
+Probe :: struct {
+	stop: bool,
+	calls: int,
+}
+
+select_stream :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
+	assert(head.status == 200)
+	return {action=.Stream, limit=64, stream=observe}
+}
+
+observe :: proc(user: rawptr, chunk: []u8) -> http.Stream_Action {
+	p := (^Probe)(user)
+	p.calls += 1
+	assert(p.calls == 1 && string(chunk) == "A")
+	return p.stop ? .Stop : .Continue
+}
+
+stream_case :: proc(authority: string, stop: bool) {
+	p := Probe{stop=stop}
+	uri := fmt.aprintf("http://%s/v1/messages?x=1&x=2", authority)
+	defer delete(uri)
+	req := http.new_request(.PATCH, uri, []http.Field{{"Content-Type", "application/json"}}, []u8{'{', '}'})
+	req.allow_plain = true
+	req.limits.max_response = 2
+	req.decide = select_stream
+	req.user = &p
+	resp, fail := http.perform(req)
+	assert(resp.body == nil && resp.head.fields == nil && resp.count == 0)
+	assert(fail.err == (stop ? http.Error.Cancelled : http.Error.Limit))
+	assert(fail.phase == .Body && fail.status == 200 && fail.committed == 1)
+	assert(p.calls == 1)
 }

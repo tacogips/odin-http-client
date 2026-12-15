@@ -23,6 +23,7 @@ Method :: enum {
 	PUT,
 	POST,
 	DELETE,
+	PATCH,
 }
 
 // Ordered, borrowed header pair. Never folded, trimmed, sorted or merged.
@@ -49,6 +50,7 @@ Error :: enum {
 	Length_Mismatch,
 	File_Io,
 	Allocation,
+	Cancelled, // the stream callback asked to stop
 }
 
 Phase :: enum {
@@ -124,7 +126,18 @@ Sink_Action :: enum {
 	Reject,
 	Memory,
 	File,
+	Stream,
 }
+
+Stream_Action :: enum {
+	Continue,
+	Stop,
+}
+
+// Receives decoded payload synchronously on the calling thread. `data` is
+// nonempty, read-only and valid only until the callback returns; copy to
+// retain. The whole slice counts as delivered even when the result is Stop.
+Stream_Proc :: proc(user: rawptr, data: []u8) -> Stream_Action
 
 // Caller decision made on the borrowed final head, before any sink write.
 Decision :: struct {
@@ -132,6 +145,7 @@ Decision :: struct {
 	limit:    u64, // tighter cap; applied together with the file capacity
 	expected: Maybe(u64), // exact decoded length when set
 	region:   File_Region, // used when action == .File
+	stream:   Stream_Proc, // required when action == .Stream; called with Request.user
 }
 
 Decide_Proc :: proc(user: rawptr, head: ^Head) -> Decision
@@ -145,6 +159,20 @@ Request :: struct {
 	limits:      Limits,
 	decide:      Decide_Proc, // nil selects the default policy
 	user:        rawptr,
+	auto_host:   bool, // true: emit exactly one Host from the URI; any caller Host is rejected
+}
+
+// Borrowing constructor for the common REST case: automatic Host, caller
+// headers in order and default limits. No parsing, allocation or I/O.
+new_request :: proc(method: Method, uri: string, headers: []Field = nil, body: []u8 = nil) -> Request {
+	return Request{
+		method    = method,
+		uri       = uri,
+		headers   = headers,
+		source    = body,
+		auto_host = true,
+		limits    = default_limits(),
+	}
 }
 
 // Owned result. Free with response_destroy.

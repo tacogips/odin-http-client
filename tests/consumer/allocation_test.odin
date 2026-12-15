@@ -62,3 +62,34 @@ allocation_rollback :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, false, "did not reach success after allocation sweep")
 }
+
+@(test)
+stream_allocations :: proc(t: ^testing.T) {
+	for i in 1..=64 {
+		f := Fault{base=context.allocator, at=i}
+		a := mem.Allocator{procedure=fault_alloc, data=&f}
+		delivered := 0
+		req := http.new_request(.PATCH, "https://example.test/")
+		req.user = &delivered
+		req.decide = proc(user: rawptr, head: ^http.Head) -> http.Decision {
+			return {
+				action=.Stream, limit=3,
+				stream=proc(user: rawptr, data: []u8) -> http.Stream_Action {
+					(^int)(user)^ += len(data)
+					return .Continue
+				},
+			}
+		}
+		resp, fail := http.perform_with(req, {user=&f, dial=dial}, a)
+		testing.expect(t, f.dials <= 1 && f.closes == f.dials)
+		testing.expect(t, resp.body == nil)
+		if fail.err == .None {
+			defer http.response_destroy(&resp)
+			testing.expect(t, f.calls < i && f.dials == 1 && resp.count == 3 && delivered == 3)
+			return
+		}
+		testing.expectf(t, fail.err == .Allocation, "allocation %d returned %v", i, fail.err)
+		testing.expect(t, resp.head.fields == nil && resp.count == 0 && delivered == 0)
+	}
+	testing.expect(t, false, "stream allocation sweep never reached success")
+}

@@ -37,6 +37,7 @@ method_name :: proc "contextless" (m: Method) -> string {
 	case .PUT: return "PUT"
 	case .POST: return "POST"
 	case .DELETE: return "DELETE"
+	case .PATCH: return "PATCH"
 	}
 	return ""
 }
@@ -44,13 +45,21 @@ method_name :: proc "contextless" (m: Method) -> string {
 // Builds the exact request head. Header names and values are copied
 // byte-for-byte in input order. Content-Length is validated against the exact
 // source length or appended when absent. Nothing is trimmed, folded or sorted.
+//
+// Host: with auto_host == false exactly one caller Host equal to the target
+// authority is required and emitted in place. With auto_host == true every
+// caller Host is rejected and one `Host: <authority>` line is emitted first.
+// All size checks use subtraction only, so no length arithmetic can overflow.
 build_request_head :: proc(
 	method: Method,
 	t: ^Target,
 	headers: []Field,
 	body_len: u64,
 	allocator: mem.Allocator,
+	auto_host: bool = false,
 ) -> (head: []u8, err: Error) {
+	mname := method_name(method)
+	if len(mname) == 0 { return nil, .Invalid_Input }
 	if method == .HEAD && body_len != 0 { return nil, .Invalid_Input }
 	host_count := 0
 	cl_count := 0
@@ -61,6 +70,7 @@ build_request_head :: proc(
 		     eq_fold(f.name, "trailer"), eq_fold(f.name, "transfer-encoding"):
 			return nil, .Invalid_Input
 		case eq_fold(f.name, "host"):
+			if auto_host { return nil, .Invalid_Input }
 			host_count += 1
 			if f.value != t.authority { return nil, .Invalid_Input }
 		case eq_fold(f.name, "content-length"):
@@ -69,27 +79,34 @@ build_request_head :: proc(
 			if !ok || v != body_len { return nil, .Invalid_Input }
 		}
 	}
-	if host_count != 1 || cl_count > 1 { return nil, .Invalid_Input }
-	need_cl := cl_count == 0 && (body_len > 0 || method == .PUT || method == .POST)
+	if (!auto_host && host_count != 1) || cl_count > 1 { return nil, .Invalid_Input }
+	need_cl := cl_count == 0 && (body_len > 0 || method == .PUT || method == .POST || method == .PATCH)
 
 	// Outbound bounds mirror the inbound ones: 64 KiB head, 8 KiB line
-	// (including CRLF), 128 fields (including the two generated ones).
-	generated := 1 + (need_cl ? 1 : 0)
-	if len(headers) + generated > MAX_FIELDS { return nil, .Limit }
+	// (including CRLF), 128 fields (including the generated ones).
+	generated := 1 + (need_cl ? 1 : 0) + (auto_host ? 1 : 0)
+	if len(headers) > MAX_FIELDS - generated { return nil, .Limit }
 	// "<METHOD> <target> HTTP/1.1\r\n"
-	if len(method_name(method)) + 1 + len(t.origin) + len(" HTTP/1.1\r\n") > MAX_LINE_BYTES { return nil, .Limit }
+	if len(t.origin) > MAX_LINE_BYTES - len(mname) - 1 - len(" HTTP/1.1\r\n") { return nil, .Limit }
+	if auto_host && len(t.authority) > MAX_LINE_BYTES - len("Host: ") - len("\r\n") { return nil, .Limit }
 	for f in headers {
-		if len(f.name) + 2 + len(f.value) + 2 > MAX_LINE_BYTES { return nil, .Limit }
+		if len(f.name) > MAX_LINE_BYTES - 4 || len(f.value) > MAX_LINE_BYTES - 4 - len(f.name) { return nil, .Limit }
 	}
 
 	b: Head_Builder
 	merr: runtime.Allocator_Error
 	b.buf, merr = make([dynamic]u8, 0, 512, allocator)
 	if merr != nil { return nil, .Allocation }
-	head_put(&b, method_name(method))
+	defer delete(b.buf)
+	head_put(&b, mname)
 	head_put(&b, " ")
 	head_put(&b, t.origin)
 	head_put(&b, " HTTP/1.1\r\n")
+	if auto_host {
+		head_put(&b, "Host: ")
+		head_put(&b, t.authority)
+		head_put(&b, "\r\n")
+	}
 	for f in headers {
 		head_put(&b, f.name)
 		head_put(&b, ": ")
@@ -107,7 +124,6 @@ build_request_head :: proc(
 		head_put(&b, "\r\n")
 	}
 	head_put(&b, "Connection: close\r\n\r\n")
-	defer delete(b.buf)
 	if b.err != .None { return nil, b.err }
 	// Hand out an exactly sized slice so `delete(head, allocator)` frees the
 	// same byte count that was allocated.
@@ -126,6 +142,6 @@ Head_Builder :: struct {
 @(private = "file")
 head_put :: proc(b: ^Head_Builder, s: string) {
 	if b.err != .None { return }
-	if len(b.buf) + len(s) > MAX_HEAD_BYTES { b.err = .Limit; return }
+	if len(s) > MAX_HEAD_BYTES - len(b.buf) { b.err = .Limit; return }
 	if _, e := append(&b.buf, ..transmute([]u8)s); e != nil { b.err = .Allocation }
 }
