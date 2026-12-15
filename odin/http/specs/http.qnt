@@ -29,7 +29,14 @@ module http {
     // Socket ownership: `sock` is true while a descriptor is open.
     sock: bool,
     opened: int,
-    closed: int
+    closed: int,
+    // Stream sink: selected at Accept; `calls` counts callback invocations;
+    // a Stop delivers its slice (stopLen after stopBefore bytes) and cancels.
+    stream: bool,
+    calls: int,
+    cancelled: bool,
+    stopBefore: int,
+    stopLen: int
   }
 
   pure val MAXCAP = 2
@@ -46,7 +53,8 @@ module http {
     phase: Init, cap: 0, attempts: 0, authorized: false, tls: false, sent: false,
     bodyless: false, chunked: false, finalChunk: false, accepted: false,
     delivered: false, interim: 0, remaining: 0, committed: 0, trailers: 0,
-    sock: false, opened: 0, closed: 0
+    sock: false, opened: 0, closed: 0,
+    stream: false, calls: 0, cancelled: false, stopBefore: 0, stopLen: 0
   }
 
   // Terminal transitions close the socket exactly once, and only if one is open.
@@ -57,7 +65,8 @@ module http {
   pure def doneState(x: State): State = closeTo(x, Done)
 
   pure def moved(x: State, k: int): State =
-    { ...x, committed: x.committed + k, remaining: x.remaining - k, delivered: true }
+    { ...x, committed: x.committed + k, remaining: x.remaining - k, delivered: true,
+      calls: x.calls + (if (x.stream) 1 else 0) }
 
   action init = {
     nondet c = 0.to(MAXCAP).oneOf()
@@ -155,27 +164,33 @@ module http {
     op' = "Reject", arg' = 0, flag' = false,
   }
 
-  action accept = all {
+  // The sink is chosen here. An oversized fixed body is refused in the head,
+  // so no sink is ever selected for it.
+  action accept(isStream: bool): bool = all {
     s.phase == Head,
     s' =
-      if (s.chunked) { ...s, phase: Chunk_Size, accepted: true }
+      if (s.chunked) { ...s, phase: Chunk_Size, accepted: true, stream: isStream }
       else if (s.remaining > s.cap) failState(s)
-      else if (s.remaining == 0) { ...doneState(s), accepted: true }
-      else { ...s, phase: Body, accepted: true },
-    op' = "Accept", arg' = 0, flag' = false,
+      else if (s.remaining == 0) { ...doneState(s), accepted: true, stream: isStream }
+      else { ...s, phase: Body, accepted: true, stream: isStream },
+    op' = "Accept", arg' = 0, flag' = isStream,
   }
 
-  // Payload of a fixed body or of the current chunk.
-  action bodyBytes(k: int): bool = all {
+  // Payload of a fixed body or of the current chunk. For a stream sink each
+  // slice is one callback; `stop` means the callback returned Stop on this
+  // slice. The slice still counts, then the exchange fails closed.
+  action bodyBytes(k: int, stop: bool): bool = all {
     or { s.phase == Body, s.phase == Chunk_Data },
     k >= 1,
     k <= s.remaining,
     k <= s.cap - s.committed,
+    stop implies s.stream,
     s' =
-      if (s.remaining - k > 0) moved(s, k)
+      if (stop) failState({ ...moved(s, k), cancelled: true, stopBefore: s.committed, stopLen: k })
+      else if (s.remaining - k > 0) moved(s, k)
       else if (s.phase == Body) doneState(moved(s, k))
       else { ...moved(s, k), phase: Chunk_Crlf },
-    op' = "Body_Bytes", arg' = k, flag' = false,
+    op' = "Body_Bytes", arg' = k, flag' = stop,
   }
 
   // A chunk-size line. Zero ends the data; a size beyond the cap fails before delivery.
@@ -235,13 +250,16 @@ module http {
 
   action step = any {
     validateOk, validateBad, dialTls, dialPlainLoopback, dialPlainDenied, dialFail,
-    trustOk, trustBad, sendDone, interimHead, finalHeadChunked, reject, accept,
+    trustOk, trustBad, sendDone, interimHead, finalHeadChunked, reject,
     chunkCrlf, trailerField, trailerEnd, badFraming, eof, timeout,
+    nondet st = Set(true, false).oneOf()
+    accept(st),
     nondet n = 0.to(MAXCAP + 1).oneOf()
     nondet bl = Set(true, false).oneOf()
     finalHead(n, bl),
     nondet k = 1.to(MAXCAP).oneOf()
-    bodyBytes(k),
+    nondet stop = (if (s.stream) Set(true, false) else Set(false)).oneOf()
+    bodyBytes(k, stop),
     nondet m = 0.to(MAXCAP + 1).oneOf()
     chunkSize(m),
   }
@@ -265,5 +283,21 @@ module http {
     // Success only at a valid boundary: a complete fixed body or the final
     // chunk, its trailers and the closing blank line.
     (s.phase == Done) implies (s.remaining == 0 and s.accepted and s.sent and (s.chunked implies s.finalChunk)),
+    // Stream sink: the caller observes a bounded prefix of the payload once.
+    // The count is the sum of the observed slices (never above the cap) and a
+    // Stop ends the observed prefix exactly at the stopping slice.
+    s.stream implies s.accepted,
+    not(s.stream) implies (s.calls == 0 and not(s.cancelled)),
+    s.calls >= 0 and s.calls <= s.committed,
+    (s.calls > 0) implies (s.stream and s.accepted and s.delivered),
+    (s.stream and s.delivered) implies s.calls >= 1,
+    s.bodyless implies (s.calls == 0 and not(s.cancelled)),
+    (s.phase == Done) implies not(s.cancelled),
+    s.cancelled implies (
+      s.phase == Failed and s.stream and s.accepted and s.delivered and s.calls >= 1 and
+      s.stopLen >= 1 and s.stopBefore >= 0 and s.committed == s.stopBefore + s.stopLen and
+      not(s.sock) and s.opened == 1 and s.closed == 1
+    ),
+    not(s.cancelled) implies (s.stopBefore == 0 and s.stopLen == 0),
   }
 }

@@ -70,6 +70,12 @@ Mstate :: struct {
 	sock:       bool, // a descriptor is open
 	opened:     int,
 	closed:     int,
+	// Stream sink: chosen at Accept, callback calls, and the stopping slice.
+	stream:     bool,
+	calls:      int,
+	cancelled:  bool,
+	stopBefore: int, // committed bytes before the stopping slice
+	stopLen:    int, // length of the stopping slice
 }
 
 m_terminal :: proc(s: Mstate) -> bool {
@@ -96,7 +102,8 @@ m_done :: proc(s: Mstate) -> Mstate {
 }
 
 // arg: Final_Head and Chunk_Size_Line -> declared size (0..cap+1); Body_Bytes
-// -> byte count. flag: Final_Head -> bodyless.
+// -> byte count. flag: Final_Head -> bodyless; Accept -> stream sink;
+// Body_Bytes -> the callback returned Stop.
 m_step :: proc(s: Mstate, op: Mop, arg: int, flag: bool) -> (Mstate, bool) {
 	r := s
 	switch op {
@@ -143,19 +150,24 @@ m_step :: proc(s: Mstate, op: Mop, arg: int, flag: bool) -> (Mstate, bool) {
 	case .Accept:
 		if s.phase != .Head { return s, false }
 		if s.chunked {
-			r.phase = .Chunk_Size; r.accepted = true
+			r.phase = .Chunk_Size; r.accepted = true; r.stream = flag
 		} else if s.remaining > s.cap {
-			r = m_fail(s)
+			r = m_fail(s) // refused in the head: no sink, no callback
 		} else if s.remaining == 0 {
-			r = m_done(s); r.accepted = true
+			r = m_done(s); r.accepted = true; r.stream = flag
 		} else {
-			r.phase = .Body; r.accepted = true
+			r.phase = .Body; r.accepted = true; r.stream = flag
 		}
 	case .Body_Bytes:
 		if s.phase != .Body && s.phase != .Chunk_Data { return s, false }
 		if arg < 1 || arg > s.remaining || arg > s.cap - s.committed { return s, false }
+		if flag && !s.stream { return s, false } // only a stream sink can stop
 		r.committed += arg; r.remaining -= arg; r.delivered = true
-		if r.remaining == 0 {
+		if s.stream { r.calls += 1 }
+		if flag {
+			// The stopping slice is delivered, then the exchange fails closed.
+			r = m_fail(r); r.cancelled = true; r.stopBefore = s.committed; r.stopLen = arg
+		} else if r.remaining == 0 {
 			if s.phase == .Body {
 				r = m_done(r)
 			} else {
@@ -209,6 +221,22 @@ m_safe :: proc(s: Mstate) -> bool {
 		return false
 	}
 	if s.phase == .Trailers && !s.finalChunk { return false }
+	// Stream sink: the caller observes a bounded prefix exactly once.
+	if s.stream && !s.accepted { return false }
+	if !s.stream && (s.calls != 0 || s.cancelled) { return false }
+	if s.calls < 0 || s.calls > s.committed { return false }
+	if s.calls > 0 && !(s.stream && s.accepted && s.delivered) { return false }
+	if s.stream && s.delivered && s.calls < 1 { return false }
+	if s.bodyless && (s.calls != 0 || s.cancelled) { return false }
+	if s.phase == .Done && s.cancelled { return false }
+	if s.cancelled {
+		if s.phase != .Failed || !s.stream || !s.accepted || !s.delivered { return false }
+		if s.calls < 1 || s.stopLen < 1 || s.stopBefore < 0 { return false }
+		if s.committed != s.stopBefore + s.stopLen { return false }
+		if s.sock || s.opened != 1 || s.closed != 1 { return false }
+	} else if s.stopBefore != 0 || s.stopLen != 0 {
+		return false
+	}
 	if s.phase == .Done {
 		if s.remaining != 0 || !s.accepted || !s.sent { return false }
 		if s.chunked && !s.finalChunk { return false }

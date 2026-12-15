@@ -721,6 +721,7 @@ test_model_exhaustive_safety :: proc(t: ^testing.T) {
 		seen[init_state] = true
 	}
 	reached_fixed, reached_chunked, reached_zero_cap_done, reached_close_after_open := false, false, false, false
+	reached_stream_done, reached_stream_fixed_final_cancel, reached_stream_chunked_cancel := false, false, false
 	for len(frontier) > 0 {
 		s := pop(&frontier)
 		testing.expect(t, m_safe(s), "unsafe state reachable")
@@ -728,6 +729,9 @@ test_model_exhaustive_safety :: proc(t: ^testing.T) {
 		if s.phase == .Done && !s.chunked && s.committed > 0 { reached_fixed = true }
 		if s.phase == .Done && s.cap == 0 { reached_zero_cap_done = true }
 		if s.phase == .Failed && s.opened == 1 && s.closed == 1 { reached_close_after_open = true }
+		if s.phase == .Done && s.stream && s.calls > 0 { reached_stream_done = true }
+		if s.cancelled && !s.chunked { reached_stream_fixed_final_cancel = true }
+		if s.cancelled && s.chunked && s.calls >= 2 { reached_stream_chunked_cancel = true }
 		for op in Mop {
 			for arg in 0 ..= M_MAX_CAP + 1 {
 				for bl in ([]bool{false, true}) {
@@ -741,6 +745,7 @@ test_model_exhaustive_safety :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, reached_fixed && reached_chunked && reached_zero_cap_done && reached_close_after_open)
+	testing.expect(t, reached_stream_done && reached_stream_fixed_final_cancel && reached_stream_chunked_cancel)
 	testing.expect(t, len(seen) < 1000000)
 }
 
