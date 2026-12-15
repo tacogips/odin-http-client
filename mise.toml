@@ -1,11 +1,8 @@
 [tools]
 python = "3.13.18"
 odin = "dev-2026-12"
-node = "24.22.1"
 java = "temurin-21.0.13.1+2.0.LTS"
 
-[settings]
-npm.package_manager = "npm"
 [tools."github:quint-co/quint"]
 version = "0.35.0"
 format = "raw"

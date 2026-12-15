@@ -10,19 +10,19 @@ Two non-blocking follow-up items remain: a narrow deadline-guard handoff window 
 
 ## Independent Verification Runs
 
-All checks were executed offline (`MISE_OFFLINE=1`) in the foreground from `/Users/taco/gits/tacogips/soko` against the current sources:
+All checks were executed offline (`MISE_OFFLINE=1`) in the foreground from the Soko repository root. All log paths are relative to that checkout.
 
 | Check | Command | Exit | Log | Result |
 | --- | --- | --- | --- | --- |
-| Full HTTP suite (`build:tls`, Lean, Quint, 100-trace ITF replay, Odin tests) | `MISE_OFFLINE=1 mise run test:http` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-test-http.log` | `axiom audit ok` (66 decls, 42 theorems); Quint `--seed=12345` 1000 samples / 100 ITF traces `[ok]`; 52/52 Odin tests passed, no tracked leaks |
-| Full TLS loopback suite + linked libraries | `MISE_OFFLINE=1 mise run test:tls` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-test-tls.log` | 9/9 passed (`untrusted`, `wrong-host`, `trusted` w/ clean `close_notify`, `garbage`, `reset`, `eof`, `stall`, `truncated`, `body-stall`); macOS frameworks + `libSystem.B.dylib` only |
-| Odin typecheck + vet | `MISE_OFFLINE=1 mise exec -- odin check odin/http -vet -no-entry-point` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-check.log` | Clean |
-| Odin native tests + vet + memory tracking (kept binary) | `MISE_OFFLINE=1 mise exec -- odin test odin/http -vet -keep-executable -define:HTTP_ITF_COUNT=100 -out:.raven/http/review-r2-http-tests` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-odin-test.log` | 52/52 passed, no tracked leaks |
-| Linked libraries (`http` test binary) | `otool -L .raven/http/review-r2-http-tests` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-otool.log` | Only macOS `CoreFoundation`, `Security`, `Foundation`, `libSystem.B.dylib` (no curl/Rust) |
-| Lean standalone check | `MISE_OFFLINE=1 mise exec -- lean odin/http/proofs/Verified.lean` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-lean.log` | Clean |
-| Raven Lean axiom audit | `MISE_OFFLINE=1 mise exec -- bin/raven-lean prove odin/http/proofs/Verified.lean` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-raven-lean.log` | `axiom audit ok` (66 declarations, 42 theorems, standard axioms only) |
-| Quint syntax/type check | `MISE_OFFLINE=1 mise exec -- bin/raven-quint check odin/http/specs/http.qnt` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-quint-check.log` | Clean |
-| Independent Quint simulation | `MISE_OFFLINE=1 mise exec -- quint run odin/http/specs/http.qnt --invariant=safe --seed=42 --max-samples=1000 --max-steps=80 --out-itf=.raven/http/review-r2-trace.itf.json` | `0` | `/Users/taco/gits/tacogips/soko/.raven/http/review-r2-quint-run.log` | `[ok] No violation found` (`--seed=42`, 1000 samples) |
+| Full HTTP suite (`build:tls`, Lean, Quint, 100-trace ITF replay, Odin tests) | `MISE_OFFLINE=1 mise run test:http` | `0` | `.raven/http/review-r2-test-http.log` | `axiom audit ok` (66 decls, 42 theorems); Quint `--seed=12345` 1000 samples / 100 ITF traces `[ok]`; 52/52 Odin tests passed, no tracked leaks |
+| Full TLS loopback suite + linked libraries | `MISE_OFFLINE=1 mise run test:tls` | `0` | `.raven/http/review-r2-test-tls.log` | 9/9 passed (`untrusted`, `wrong-host`, `trusted` w/ clean `close_notify`, `garbage`, `reset`, `eof`, `stall`, `truncated`, `body-stall`); macOS frameworks + `libSystem.B.dylib` only |
+| Odin typecheck + vet | `MISE_OFFLINE=1 mise exec -- odin check odin/http -vet -no-entry-point` | `0` | `.raven/http/review-r2-check.log` | Clean |
+| Odin native tests + vet + memory tracking (kept binary) | `MISE_OFFLINE=1 mise exec -- odin test odin/http -vet -keep-executable -define:HTTP_ITF_COUNT=100 -out:.raven/http/review-r2-http-tests` | `0` | `.raven/http/review-r2-odin-test.log` | 52/52 passed, no tracked leaks |
+| Linked libraries (`http` test binary) | `otool -L .raven/http/review-r2-http-tests` | `0` | `.raven/http/review-r2-otool.log` | Only macOS `CoreFoundation`, `Security`, `Foundation`, `libSystem.B.dylib` (no curl/Rust) |
+| Lean standalone check | `MISE_OFFLINE=1 mise exec -- lean odin/http/proofs/Verified.lean` | `0` | `.raven/http/review-r2-lean.log` | Clean |
+| Raven Lean axiom audit | `MISE_OFFLINE=1 mise exec -- bin/raven-lean prove odin/http/proofs/Verified.lean` | `0` | `.raven/http/review-r2-raven-lean.log` | `axiom audit ok` (66 declarations, 42 theorems, standard axioms only) |
+| Quint syntax/type check | `MISE_OFFLINE=1 mise exec -- bin/raven-quint check odin/http/specs/http.qnt` | `0` | `.raven/http/review-r2-quint-check.log` | Clean |
+| Independent Quint simulation | `MISE_OFFLINE=1 mise exec -- quint run odin/http/specs/http.qnt --invariant=safe --seed=42 --max-samples=1000 --max-steps=80 --out-itf=.raven/http/review-r2-trace.itf.json` | `0` | `.raven/http/review-r2-quint-run.log` | `[ok] No violation found` (`--seed=42`, 1000 samples) |
 
 > **Public API compatibility with `odin/s3`**: All symbols consumed by `odin/s3` (`perform`, `Request`, `Response`, `Failure`, `Field`, `Head`, `Decision`, `Decide_Proc`, `File_Region`, `Source`, `Limits`, `Method`, `Error`, `DEFAULT_ERROR_CAP`, `default_limits`, `method_name`, `head_destroy`, `response_destroy`) preserve their exact signatures and field layouts. Running `odin check odin/s3` currently fails solely due to an unrelated missing `Fail_Allocator` type in `odin/sigv4/oom_sweep_test.odin` (outside `odin/http` scope), with zero diagnostics against `odin/http`.
 
