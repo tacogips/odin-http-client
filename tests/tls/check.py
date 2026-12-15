@@ -13,6 +13,7 @@ before the case returns. Cases:
   body-stall              a stalled body is bounded by the idle budget
 """
 from pathlib import Path
+import os
 import socket
 import ssl
 import struct
@@ -152,7 +153,9 @@ def exercise(directory, mode):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(dir=".raven") as tmp:
+    root = subprocess.check_output(["python", "-B", "scripts/odin_paths.py"], text=True).strip()
+    with tempfile.TemporaryDirectory(prefix="run.", dir=root) as tmp:
+        os.environ.update(TMPDIR=tmp, TMP=tmp, TEMP=tmp)
         directory = Path(tmp)
         issue(directory, "root", None)
         issue(directory, "loopback", "127.0.0.1")

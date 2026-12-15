@@ -3,10 +3,20 @@ python = "3.13.18"
 odin = "dev-2026-12"
 node = "24.22.1"
 java = "temurin-21.0.13.1+2.0.LTS"
-"npm:@informalsystems/quint" = "0.35.0"
 
 [settings]
 npm.package_manager = "npm"
+[tools."github:quint-co/quint"]
+version = "0.35.0"
+format = "raw"
+bin = "quint"
+
+[tools."github:quint-co/quint".platforms]
+macos-x64 = { asset_pattern = "quint-macos-amd64" }
+macos-arm64 = { asset_pattern = "quint-macos-arm64" }
+linux-x64 = { asset_pattern = "quint-linux-amd64" }
+linux-arm64 = { asset_pattern = "quint-linux-arm64" }
+windows-x64 = { asset_pattern = "quint-pc-amd64.exe", bin = "quint.exe" }
 [tools."github:leanprover/lean4"]
 version = "4.36.0"
 strip_components = 1
@@ -47,4 +57,16 @@ run = [
 run = "python scripts/prepare_tls.py"
 
 [tasks.test]
-depends = ["test:http", "test:tls"]
+depends = ["test:http", "test:tls", "test:consumer"]
+
+[tasks."test:consumer"]
+depends = ["build:tls"]
+run = '''
+set -eu
+python -B .agents/skills/odin-package-design/scripts/deps.py tests/consumer --require odin/http --forbid vendor/raven
+odin test tests/consumer -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:.raven/consumer-alloc
+for mode in none speed; do
+  odin build tests/consumer -vet -o:"$mode" -out:".raven/consumer-$mode"
+  python -B tests/consumer/check.py ".raven/consumer-$mode"
+done
+'''
