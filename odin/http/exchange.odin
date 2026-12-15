@@ -287,6 +287,11 @@ exchange :: proc(
 				phase = .Body
 				gated = true
 			case .Data:
+				// A successful read can race the idle guard. Reject late bytes
+				// before touching the sink. stream_deliver checks at dispatch.
+				if decision.action != .Stream && expired(conn, idle_deadline) {
+					return {}, mk(.Timeout, phase, status, count)
+				}
 				switch decision.action {
 				case .Stream:
 					// Cancellation, timeout and bad callback results end the
@@ -317,6 +322,9 @@ exchange :: proc(
 				idle_deadline = dl
 				if conn.set_deadline != nil {conn.set_deadline(conn.user, dl)}
 			case .Complete:
+				// A trailing zero chunk or trailer terminator makes no payload
+				// progress and cannot turn an expired exchange into success.
+				if expired(conn, idle_deadline) { return {}, mk(.Timeout, phase, status, count) }
 				if exp, has := expected.?; has && count != exp {
 					return {}, mk(.Length_Mismatch, phase, status, count)
 				}
