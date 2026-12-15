@@ -25,6 +25,22 @@ main :: proc() {
 		limits.request = 5 * time.Second
 	}
 	req := http.Request{method = .GET, uri = target, headers = headers[:], limits = limits}
+	callbacks := 0
+	if mode == "patch-stream" {
+		req = http.new_request(.PATCH, target)
+		req.user = &callbacks
+		req.decide = proc(user: rawptr, h: ^http.Head) -> http.Decision {
+			assert(h.status == 200)
+			return {
+				action=.Stream, limit=1,
+				stream=proc(user: rawptr, data: []u8) -> http.Stream_Action {
+					assert(string(data) == "A")
+					(^int)(user)^ += 1
+					return .Stop
+				},
+			}
+		}
+	}
 	trust: cert_store.Store
 	cert_store.init(&trust)
 	defer cert_store.destroy(&trust)
@@ -43,6 +59,8 @@ main :: proc() {
 
 	ok := false
 	switch mode {
+	case "patch-stream":
+		ok = failure.err == .Cancelled && failure.committed == 1 && callbacks == 1 && response.body == nil
 	case "trusted":
 		ok = failure.err == .None && string(response.body) == "日本語"
 	case "untrusted", "wrong-host":

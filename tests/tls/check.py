@@ -5,6 +5,7 @@ Every case is a finite scripted peer on an ephemeral 127.0.0.1 port, joined
 before the case returns. Cases:
 
   untrusted, wrong-host   real certificate validation failures
+  patch-stream            PATCH with automatic Host, stop before final chunk
   trusted                 success, then the client must send close_notify
   garbage, reset          a non-TLS peer and a TCP reset are not validation
                           failures
@@ -101,7 +102,7 @@ def tls_case(directory, mode):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(directory / (label + ".pem"), directory / (label + ".key"))
-    handshake_expected = mode in ("trusted", "truncated", "body-stall")
+    handshake_expected = mode in ("trusted", "patch-stream", "truncated", "body-stall")
     with socket.socket() as listener:
         listener.settimeout(10)
         listener.bind(("127.0.0.1", 0))
@@ -117,9 +118,21 @@ def tls_case(directory, mode):
                     if not handshake_expected:
                         raise AssertionError("unexpected TLS handshake success")
                     data = read_head(conn)
-                    if not data.startswith(b"GET /%E6%9D%B1?x=%2B HTTP/1.1\r\n"):
+                    if mode == "patch-stream":
+                        host = f"127.0.0.1:{listener.getsockname()[1]}"
+                        expected = (
+                            f"PATCH /%E6%9D%B1?x=%2B HTTP/1.1\r\nHost: {host}\r\n"
+                            "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        ).encode()
+                        if data != expected:
+                            raise AssertionError("unexpected TLS PATCH bytes")
+                    elif not data.startswith(b"GET /%E6%9D%B1?x=%2B HTTP/1.1\r\n"):
                         raise AssertionError("request target changed")
-                    if mode == "trusted":
+                    if mode == "patch-stream":
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n")
+                        if conn.recv(1) != b"":
+                            raise AssertionError("expected clean TLS close on stream stop")
+                    elif mode == "trusted":
                         conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n"
                                      + "日本語".encode())
                         # A clean TLS close from the client is a close_notify alert:
@@ -160,6 +173,6 @@ if __name__ == "__main__":
         issue(directory, "root", None)
         issue(directory, "loopback", "127.0.0.1")
         issue(directory, "other", "127.0.0.2")
-        for mode in ("untrusted", "wrong-host", "trusted", "garbage", "reset", "eof", "stall", "truncated", "body-stall"):
+        for mode in ("untrusted", "wrong-host", "trusted", "patch-stream", "garbage", "reset", "eof", "stall", "truncated", "body-stall"):
             exercise(directory, mode)
         print("tls fixture: all cases passed")

@@ -1,6 +1,7 @@
 package http
 
 import "core:mem"
+import "core:sys/posix"
 import "core:strings"
 import "core:testing"
 
@@ -17,6 +18,7 @@ Collect :: struct {
 	stop_at:       int, // 1-based call that answers Stop; 0 never
 	bad_action:    bool, // answer an out-of-range Stream_Action
 	action:        Sink_Action,
+	region:        File_Region,
 	cb:            Stream_Proc,
 	limit:         u64,
 	expected:      Maybe(u64),
@@ -42,7 +44,7 @@ collect_decide :: proc(user: rawptr, h: ^Head) -> Decision {
 	c.decides += 1
 	if c.fake != nil { c.fake.clock += c.decide_advance }
 	if c.reject { return Decision{action = .Reject} }
-	return Decision{action = c.action, stream = c.cb, limit = c.limit, expected = c.expected}
+	return Decision{action = c.action, region = c.region, stream = c.cb, limit = c.limit, expected = c.expected}
 }
 
 collect_destroy :: proc(c: ^Collect) {
@@ -452,12 +454,20 @@ test_stream_truncation_after_progress_keeps_prefix :: proc(t: ^testing.T) {
 test_expected_length_and_cap_priority :: proc(t: ^testing.T) {
 	two := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n"
 	big := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n0\r\n\r\n"
-	for sink in ([]Sink_Action{.Stream, .Memory}) {
+	for sink in ([]Sink_Action{.Stream, .Memory, .File}) {
 		run :: proc(sink: Sink_Action, msg: string, limit: u64, expected: Maybe(u64)) -> (c: Collect, fail: Failure, resp: Response, f: Fake) {
 			pieces := make([][]u8, 1, context.temp_allocator)
 			pieces[0] = bytes_of(msg)
 			f = Fake{pieces = pieces, then = .Eof}
 			req := stream_req(&c)
+			if sink == .File {
+				path: cstring = ".raven/http/expected.bin"
+				fd := open_scratch(path)
+				assert(fd >= 0)
+				posix.unlink(path)
+				c.region = File_Region{fd=i32(fd), length=100}
+			}
+			defer if sink == .File {posix.close(posix.FD(c.region.fd))}
 			c.action = sink
 			c.limit = limit
 			c.expected = expected
@@ -710,4 +720,27 @@ test_memory_sink_unchanged_by_stream_support :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_prefix(string(f.out[:]), "GET /w HTTP/1.1\r\nHost: 127.0.0.1:9\r\n"))
 	response_destroy(&resp)
 	delete(f.out)
+}
+
+@(test)
+test_stream_idle_before_first_delivery :: proc(t: ^testing.T) {
+	cases := []struct {head, tail: string, phase: Phase}{
+		{"HTTP/1.1 204 No Content\r\n\r\n", "", .Head},
+		{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "", .Head},
+		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n", "a", .Body},
+		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n", "X-Test: 1\r\n\r\n", .Body},
+	}
+	for sample in cases {
+		f := Fake{pieces=[][]u8{bytes_of(sample.head), bytes_of(sample.tail)}, then=.Eof, read_adv=10}
+		defer delete(f.out)
+		c := Collect{fake=&f, decide_advance=sample.phase == .Head ? 10 : 0}
+		defer collect_destroy(&c)
+		req := stream_req(&c)
+		req.limits.idle = 10
+		resp, failure := run_fake(&f, req)
+		defer response_destroy(&resp)
+		testing.expect_value(t, failure.err, Error.Timeout)
+		testing.expect_value(t, failure.phase, sample.phase)
+		testing.expect(t, c.decides == 1 && c.calls == 0 && failure.committed == 0 && f.closes == 1)
+	}
 }

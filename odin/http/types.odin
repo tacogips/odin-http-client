@@ -73,7 +73,7 @@ Failure :: struct {
 
 Limits :: struct {
 	max_upload:   u64,
-	max_response: u64, // success-body cap (2xx) for memory
+	max_response: u64, // success-body cap (2xx) for memory and streams
 	max_error:    u64, // non-2xx body cap
 	max_meta:     u64, // aggregate chunk-size/CRLF bytes
 	connect:      time.Duration, // zero selects the default
@@ -142,7 +142,7 @@ Stream_Proc :: proc(user: rawptr, data: []u8) -> Stream_Action
 // Caller decision made on the borrowed final head, before any sink write.
 Decision :: struct {
 	action:   Sink_Action,
-	limit:    u64, // tighter cap; applied together with the file capacity
+	limit:    u64, // capped by policy for memory and streams, by capacity for files
 	expected: Maybe(u64), // exact decoded length when set
 	region:   File_Region, // used when action == .File
 	stream:   Stream_Proc, // required when action == .Stream; called with Request.user
@@ -179,7 +179,7 @@ new_request :: proc(method: Method, uri: string, headers: []Field = nil, body: [
 Response :: struct {
 	head:      Head,
 	count:     u64,
-	body:      []u8, // nil for file sinks and empty bodies
+	body:      []u8, // nil for files, streams and empty bodies
 	allocator: mem.Allocator,
 }
 
