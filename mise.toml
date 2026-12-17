@@ -54,6 +54,7 @@ run = [
 ]
 
 [tasks."build:tls"]
+depends = ["builds:prepare"]
 run = "python scripts/prepare_tls.py"
 
 [tasks.test]
