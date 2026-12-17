@@ -27,6 +27,7 @@ linux-x64 = { asset_pattern = "lean-*-linux.tar.zst" }
 linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
 windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 [tasks."build:port-raven"]
+depends = ["builds:prepare"]
 description = "Build the pinned verifier for HTTP"
 run = [
   "mkdir -p .raven",
@@ -59,7 +60,7 @@ run = "python scripts/prepare_tls.py"
 depends = ["test:http", "test:tls", "test:consumer"]
 
 [tasks."test:consumer"]
-depends = ["build:tls"]
+depends = ["builds:prepare", "build:tls"]
 run = '''
 set -eu
 python -B .agents/skills/odin-package-design/scripts/deps.py tests/consumer --require odin/http --forbid vendor/raven
@@ -70,3 +71,9 @@ for mode in none speed; do
   python -B tests/consumer/check.py ".raven/consumer-$mode"
 done
 '''
+
+[tasks."builds:prepare"]
+run = "python -B vendor/raven/cli/build_paths.py --project ."
+
+[tasks."builds:migrate"]
+run = "python -B vendor/raven/cli/build_paths.py --project . --migrate"
