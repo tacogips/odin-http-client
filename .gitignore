@@ -1,4 +1,5 @@
-.raven/
+/.raven
+/_apalache-out
 .riela/*
 !.riela/workflows/
 __pycache__/
