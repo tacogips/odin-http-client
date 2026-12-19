@@ -38,6 +38,7 @@ depends = ["build:port-raven", "build:tls"]
 run = [
   "odin build tests/tls -vet -out:.raven/tls-client",
   "python tests/tls/check.py",
+  "python -B tests/tls/cache.py",
   "otool -L .raven/tls-client",
 ]
 

@@ -24,12 +24,17 @@ for op, args, err in [
 \t\ti += count
 """)
 files["tls_buffer.odin"] = buffer.encode()
-target.mkdir(parents=True, exist_ok=True)
-with TemporaryDirectory(dir=target.parent) as tmp:
-    for name, data in files.items():
-        dest = target / name
-        if dest.exists() and dest.read_bytes() == data:
-            continue
-        staged = Path(tmp) / name
-        staged.write_bytes(data)
-        staged.replace(dest)
+# A warmed checkout can be consumed by a read-only verification worker.
+# Compare the patched bytes on every run, including toolchain upgrades.
+changes = {}
+for name, data in files.items():
+    dest = target / name
+    if not dest.is_file() or dest.read_bytes() != data:
+        changes[name] = data
+if changes:
+    target.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        for name, data in changes.items():
+            staged = Path(tmp) / name
+            staged.write_bytes(data)
+            staged.replace(target / name)
