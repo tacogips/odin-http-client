@@ -113,7 +113,7 @@ memory_allocation_respects_acceptance_and_completion_boundaries :: proc(t: ^test
 	Script :: struct {
 		base: mem.Allocator,
 		tick, advance_to: i64,
-		reads, closes, allocations: int,
+		reads, closes, allocations, arms, arms_at_allocation: int,
 		armed, fixed, fail_allocation, claim, fired: bool,
 		allocation_index: int,
 	}
@@ -122,7 +122,7 @@ memory_allocation_respects_acceptance_and_completion_boundaries :: proc(t: ^test
 		final_copy := stage == 3
 		for tick in ([]i64{8, 9, 10, 11}) {
 			claim := tick == 8
-			if claim && stage != 2 { continue }
+			if claim && stage == 3 { continue }
 			for fail_allocation in ([]bool{false, true}) {
 				s := Script{base = context.allocator, advance_to = claim ? 9 : tick, fixed = fixed, fail_allocation = fail_allocation,
 					claim = claim, allocation_index = final_copy ? 2 : 1}
@@ -135,6 +135,7 @@ memory_allocation_respects_acceptance_and_completion_boundaries :: proc(t: ^test
 					case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 						if s.armed { s.allocations += 1 }
 						if s.armed && s.allocations == s.allocation_index {
+							s.arms_at_allocation = s.arms
 							s.tick = s.advance_to
 							s.fired = s.claim
 							if s.fail_allocation { return nil, .Out_Of_Memory }
@@ -154,6 +155,7 @@ memory_allocation_respects_acceptance_and_completion_boundaries :: proc(t: ^test
 						user = user,
 						now = proc(user: rawptr) -> i64 { return (^Script)(user).tick },
 						fired = proc(user: rawptr) -> bool { return (^Script)(user).fired },
+						set_deadline = proc(user: rawptr, _: i64) { (^Script)(user).arms += 1 },
 						close = proc(user: rawptr) { (^Script)(user).closes += 1 },
 						write = proc(_: rawptr, buf: []u8) -> (int, http.Io_Status) { return len(buf), .Ok },
 						read = proc(user: rawptr, buf: []u8) -> (int, http.Io_Status) {
@@ -172,6 +174,7 @@ memory_allocation_respects_acceptance_and_completion_boundaries :: proc(t: ^test
 				resp, fail := http.perform_with(req, dialer, allocator)
 				defer http.response_destroy(&resp)
 				testing.expect(t, s.allocations >= s.allocation_index && s.closes == 1)
+				if !fixed && (claim || tick >= 10) { testing.expect_value(t, s.arms, s.arms_at_allocation) }
 				if (tick < 10 || final_copy) && !fail_allocation && !claim {
 					testing.expect_value(t, fail.err, http.Error.None)
 					testing.expect_value(t, string(resp.body), "A")

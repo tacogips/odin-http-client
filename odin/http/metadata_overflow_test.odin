@@ -31,3 +31,18 @@ test_chunk_metadata_last_byte :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.err, Error.Limit)
 	testing.expect_value(t, d.meta_total, max(u64))
 }
+
+// CRLF framing also accepts the last representable metadata byte only once.
+@(test)
+test_chunk_crlf_metadata_last_byte :: proc(t: ^testing.T) {
+	d := Decoder{phase = .Chunk_Crlf, meta_limit = max(u64), meta_total = max(u64) - 1}
+	n, step, _ := decoder_feed(&d, transmute([]u8)string("\r"))
+	testing.expect_value(t, n, 1)
+	testing.expect(t, step != .Failed)
+	testing.expect_value(t, d.meta_total, max(u64))
+	n, step, _ = decoder_feed(&d, transmute([]u8)string("\n"))
+	testing.expect_value(t, n, 1)
+	testing.expect_value(t, step, Step.Failed)
+	testing.expect_value(t, d.err, Error.Limit)
+	testing.expect_value(t, d.meta_total, max(u64))
+}

@@ -455,7 +455,7 @@ test_expected_length_and_cap_priority :: proc(t: ^testing.T) {
 	two := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n"
 	big := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n0\r\n\r\n"
 	for sink in ([]Sink_Action{.Stream, .Memory, .File}) {
-		run :: proc(sink: Sink_Action, msg: string, limit: u64, expected: Maybe(u64)) -> (c: Collect, fail: Failure, resp: Response, f: Fake) {
+		run :: proc(t: ^testing.T, sink: Sink_Action, msg: string, limit: u64, expected: Maybe(u64)) -> (c: Collect, fail: Failure, resp: Response, f: Fake) {
 			pieces := make([][]u8, 1, context.temp_allocator)
 			pieces[0] = bytes_of(msg)
 			f = Fake{pieces = pieces, then = .Eof}
@@ -465,37 +465,56 @@ test_expected_length_and_cap_priority :: proc(t: ^testing.T) {
 				fd := open_scratch(path)
 				assert(fd >= 0)
 				posix.unlink(path)
-				c.region = File_Region{fd=i32(fd), length=100}
+				sentinel := "0123456789"
+				testing.expect_value(t, int(posix.pwrite(fd, raw_data(sentinel), uint(len(sentinel)), 0)), len(sentinel))
+				c.region = File_Region{fd=i32(fd), offset=3, length=100}
 			}
 			defer if sink == .File {posix.close(posix.FD(c.region.fd))}
 			c.action = sink
 			c.limit = limit
 			c.expected = expected
 			resp, fail = run_fake(&f, req)
+			if sink == .File && limit <= 3 {
+				data: [10]u8
+				testing.expect_value(t, int(posix.pread(posix.FD(c.region.fd), raw_data(data[:]), len(data), 0)), len(data))
+				testing.expect_value(t, string(data[:]), "012A456789")
+			}
 			return
 		}
 		// Chunked overrun past `expected` within the cap: refused before the chunk.
-		c1, fail1, resp1, f1 := run(sink, two, 100, u64(4))
+		c1, fail1, resp1, f1 := run(t, sink, two, 100, u64(4))
 		testing.expect_value(t, fail1.err, Error.Length_Mismatch)
 		testing.expect_value(t, fail1.committed, u64(3))
 		response_destroy(&resp1); collect_destroy(&c1); delete(f1.out)
 		// `expected` above the ceiling is refused in the head, chunked or not.
-		c2, fail2, resp2, f2 := run(sink, two, 50, u64(51))
+		c2, fail2, resp2, f2 := run(t, sink, two, 50, u64(51))
 		testing.expect_value(t, fail2.err, Error.Limit)
 		testing.expect_value(t, fail2.phase, Phase.Head)
 		testing.expect_value(t, fail2.committed, u64(0))
 		response_destroy(&resp2); collect_destroy(&c2); delete(f2.out)
 		// Past both: the policy cap wins.
-		c3, fail3, resp3, f3 := run(sink, big, 4, u64(3))
+		c3, fail3, resp3, f3 := run(t, sink, big, 4, u64(3))
 		testing.expect_value(t, fail3.err, Error.Limit)
 		testing.expect_value(t, fail3.committed, u64(0))
 		response_destroy(&resp3); collect_destroy(&c3); delete(f3.out)
+		// Both limits are evaluated after a committed prefix.
+		prefix := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n2\r\nBC\r\n0\r\n\r\n"
+		for limit in ([]u64{2, 3}) {
+			c, fail, resp, f := run(t, sink, prefix, limit, u64(2))
+			want := limit == 2 ? Error.Limit : Error.Length_Mismatch
+			testing.expect_value(t, fail, Failure{err = want, phase = .Body, status = 200, committed = 1})
+			testing.expect(t, resp.body == nil && resp.count == 0)
+			if sink == .Stream {
+				testing.expect_value(t, string(c.buf[:]), "A")
+			}
+			response_destroy(&resp); collect_destroy(&c); delete(f.out)
+		}
 		// Exact expectation succeeds; a short body fails at completion.
-		c4, fail4, resp4, f4 := run(sink, two, 100, u64(6))
+		c4, fail4, resp4, f4 := run(t, sink, two, 100, u64(6))
 		testing.expect_value(t, fail4.err, Error.None)
 		testing.expect_value(t, resp4.count, u64(6))
 		response_destroy(&resp4); collect_destroy(&c4); delete(f4.out)
-		c5, fail5, resp5, f5 := run(sink, two, 100, u64(7))
+		c5, fail5, resp5, f5 := run(t, sink, two, 100, u64(7))
 		testing.expect_value(t, fail5.err, Error.Length_Mismatch)
 		testing.expect_value(t, fail5.committed, u64(6))
 		response_destroy(&resp5); collect_destroy(&c5); delete(f5.out)
@@ -826,6 +845,52 @@ test_incomplete_trailer_terminal_io_is_arbitrated_at_return :: proc(t: ^testing.
 		} else {
 			testing.expect_value(t, fail, Failure{err = c.err, phase = .Body, status = 200, committed = 1})
 			testing.expect(t, resp.body == nil && resp.head.status == 0 && resp.count == 0)
+		}
+	}
+}
+
+// A claimed guard remains authoritative even before shutdown is published.
+@(test)
+test_buffered_completion_observes_unpublished_guard_claim :: proc(t: ^testing.T) {
+	Script :: struct { f: Fake, g: Guard, sink: ^Collect, renewal: bool, checks: int, claim_at_completion: bool, reads: int }
+	for chunked in ([]bool{false, true}) {
+		for completion in ([]bool{false, true}) {
+			wire := "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA"
+			if chunked { wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\n\r\n" }
+			sink: Collect
+			defer collect_destroy(&sink)
+			s := Script{f = {pieces = {bytes_of(wire)}}, sink = &sink, claim_at_completion = completion}
+			defer delete(s.f.out)
+			req := stream_req(&sink)
+			resp, fail := perform_with(req, {user = &s, dial = proc(u: rawptr, _: ^Target, _: Limits) -> (Conn, Error, Phase) {
+				return {user = u,
+					now = proc(u: rawptr) -> i64 { return (^Script)(u).f.clock },
+					set_deadline = proc(u: rawptr, d: i64) {
+						s := (^Script)(u)
+						if s.sink.calls > 0 {
+							s.renewal = true
+							if !s.claim_at_completion { guard_cas(&s.g, guard_snapshot(&s.g), -1) }
+						}
+						guard_set_deadline(&s.g, d)
+					},
+					fired = proc(u: rawptr) -> bool {
+						s := (^Script)(u)
+						if s.renewal && s.claim_at_completion {
+							s.checks += 1
+							if s.checks == 2 { guard_cas(&s.g, guard_snapshot(&s.g), -1) }
+						}
+						return guard_fired(&s.g)
+					},
+					write = proc(u: rawptr, b: []u8) -> (int, Io_Status) { return fake_write(&(^Script)(u).f, b) },
+					read = proc(u: rawptr, b: []u8) -> (int, Io_Status) { s := (^Script)(u); s.reads += 1; if s.reads > 1 { panic("unexpected read") }; return fake_read(&s.f, b) },
+					close = proc(u: rawptr) { fake_close(&(^Script)(u).f) },
+				}, .None, .Dial
+			}})
+			defer response_destroy(&resp)
+			testing.expect_value(t, fail, Failure{err = .Timeout, phase = .Body, status = 200, committed = 1})
+			testing.expect(t, resp.body == nil && resp.count == 0 && resp.head.status == 0)
+			testing.expect(t, s.renewal && s.reads == 1 && s.f.closes == 1 && sink.calls == 1)
+			testing.expect_value(t, string(sink.buf[:]), "A")
 		}
 	}
 }

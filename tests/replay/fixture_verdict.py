@@ -8,9 +8,9 @@ from tempfile import TemporaryDirectory
 
 CASES = {
     "exhaustedWire", "headFirstByteOnly", "headHold", "headOnePacedByte",
-    "headPaced", "lateBrokenPipe", "lateEOF", "lateHeadHold", "latePacedByte",
+    "headPaced", "headRetrySuccess", "lateBrokenPipe", "lateEOF", "lateHeadHold", "latePacedByte",
     "lateUploadHold", "optionalReset", "pacingCutoffEquality", "shortPacingWake",
-    "trailerAOnly", "trailerOnePacedByte", "trailerPaced", "trailerZeroOnly",
+    "trailerAOnly", "trailerOnePacedByte", "trailerPaced", "trailerRetrySuccess", "trailerZeroOnly",
     "uploadHold", "wrongHeadPhase", "wrongUploadPhase",
 }
 NAMES = {case + "Test.itf.json" for case in CASES}

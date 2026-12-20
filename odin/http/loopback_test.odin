@@ -1,5 +1,7 @@
 package http
 
+import "core:mem"
+
 // Offline integration tests over real loopback sockets. Every peer is a
 // finite scripted thread bound to an ephemeral 127.0.0.1 or ::1 port and is
 // joined before its test returns. No external network is used.
@@ -264,9 +266,14 @@ peer_response :: proc(p: ^Peer, ops: Peer_Wire_Ops) {
 peer_accepts :: proc(p: ^Peer, fail: Failure, want_phase: Phase) -> bool {
 	if p.mode == .Stall { return p.held && fail.err == .Timeout && fail.phase == want_phase }
 	if p.mode == .Trickle {
-		return p.client_closed && p.paced >= 2 && fail.err == .Timeout && fail.phase == want_phase
+		return p.client_closed && p.paced >= 2 && fail.err == .Timeout && fail.phase == want_phase && (want_phase != .Body || fail.committed == 1)
 	}
-	return p.mode == .Reset ? p.reset_armed : p.client_closed
+	if p.mode == .Reset {
+		return p.reset_armed && fail.status == 0 && fail.committed == 0 &&
+			((fail.err == .Socket_Io && (fail.phase == .Send || fail.phase == .Head)) ||
+			 (fail.err == .Truncated && fail.phase == .Head))
+	}
+	return p.client_closed
 }
 
 @(private = "file")
@@ -624,7 +631,10 @@ test_loopback_peer_resets_do_not_kill_the_process :: proc(t: ^testing.T) {
 		resp, fail, _, ok := loopback_exchange(&p, .GET, "/o", nil, nil, loop_limits(5 * time.Second, 0))
 		testing.expect(t, ok)
 		testing.expect(t, p.reset_armed)
-		testing.expect(t, fail.err == .Socket_Io || fail.err == .Truncated, fmt.tprintf("got %v", fail.err))
+		testing.expect(t, peer_accepts(&p, fail, .Head), fmt.tprintf("got %v", fail))
+		testing.expect_value(t, resp.count, u64(0))
+		testing.expect(t, resp.body == nil)
+		testing.expect_value(t, resp.head.status, 0)
 		response_destroy(&resp)
 		peer_free(&p)
 	}
@@ -637,7 +647,10 @@ test_loopback_peer_resets_do_not_kill_the_process :: proc(t: ^testing.T) {
 		testing.expect(t, p.reset_armed)
 		testing.expect(t, strings.has_prefix(string(peer_request(&p)), "PUT /big "))
 		testing.expect_value(t, request_content_length(string(peer_request(&p))), len(body))
-		testing.expect(t, fail.err == .Socket_Io || fail.err == .Truncated, fmt.tprintf("got %v", fail.err))
+		testing.expect(t, peer_accepts(&p, fail, .Head), fmt.tprintf("got %v", fail))
+		testing.expect_value(t, resp.count, u64(0))
+		testing.expect(t, resp.body == nil)
+		testing.expect_value(t, resp.head.status, 0)
 		response_destroy(&resp)
 		peer_free(&p)
 	}
@@ -1000,6 +1013,7 @@ FIXTURE_CASES := [?]Fixture_Case{
 	{"headHoldTest", "init start client wake wake", "hold", "held", true, true},
 	{"headOnePacedByteTest", "init start pacingWake matchingWritePoll send pacingWake matchingWritePoll send client", "send", "failed", false, false},
 	{"headPacedTest", "init start pacingWake matchingWritePoll send matchingWritePoll send pacingWake matchingWritePoll send client pacingWake matchingWritePoll send closureRecv closureRecv", "receive", "eof", true, true},
+	{"headRetrySuccessTest", "init start pacingWake matchingWritePoll send matchingWritePoll send matchingWritePoll send pacingWake matchingWritePoll send client pacingWake matchingWritePoll send closureRecv", "receive", "eof", true, true},
 	{"lateBrokenPipeTest", "init start pacingWake matchingWritePoll send pacingWake matchingWritePoll send pacingWake matchingWritePoll send client", "send", "failed", false, false},
 	{"lateEOFTest", "init start pacingWake matchingWritePoll send pacingWake matchingWritePoll send closureRecv client", "receive", "failed", false, false},
 	{"lateHeadHoldTest", "init start wake client", "hold", "failed", false, false},
@@ -1011,6 +1025,7 @@ FIXTURE_CASES := [?]Fixture_Case{
 	{"trailerAOnlyTest", "init start matchingWritePoll send client", "send", "failed", false, false},
 	{"trailerOnePacedByteTest", "init start matchingWritePoll send pacingWake matchingWritePoll send pacingWake matchingWritePoll send client", "send", "failed", false, false},
 	{"trailerPacedTest", "init start matchingWritePoll send pacingWake matchingWritePoll send pacingWake matchingWritePoll send client pacingWake matchingWritePoll send closureRecv", "receive", "eof", true, true},
+	{"trailerRetrySuccessTest", "init start matchingWritePoll send pacingWake matchingWritePoll send matchingWritePoll send matchingWritePoll send pacingWake matchingWritePoll send client pacingWake matchingWritePoll send closureRecv", "receive", "eof", true, true},
 	{"trailerZeroOnlyTest", "init start matchingWritePoll send pacingWake matchingWritePoll send client", "send", "failed", false, false},
 	{"uploadHoldTest", "init start wake client", "hold", "held", true, true},
 	{"wrongHeadPhaseTest", "init start wake client", "hold", "held", true, false},
@@ -1103,7 +1118,8 @@ fixture_next :: proc(r: ^Fixture_Replay, op: string) -> (json.Object, bool) {
 	if !r.bad { fixture_compare(r) }
 	fixture_client(r)
 	if r.bad { return nil, false }
-	if r.index + 1 == len(r.rows) && r.c.name == "shortPacingWakeTest" && op == "pacingWake" {
+	if r.index + 1 == len(r.rows) && op == "pacingWake" &&
+	   r.c.name == "shortPacingWakeTest" {
 		r.unwound = true
 		return nil, false
 	}
@@ -1282,7 +1298,7 @@ fixture_replay :: proc(t: ^testing.T, directory: string, c: Fixture_Case) -> boo
 	got := Failure{err = .Timeout}
 	switch r.phase {
 	case "Head": got.phase = .Head
-	case "Body": got.phase = .Body
+	case "Body": got.phase = .Body; got.committed = 1
 	case "Send": got.phase = .Send
 	case: got.err = .None
 	}
@@ -1611,6 +1627,10 @@ test_dial_dns_and_setup_respect_the_same_cutoff :: proc(t: ^testing.T) {
 		calls4, calls6, connects, setups, spawns: int,
 	}
 	for c in ([?]Cases{
+        {{v4_tick = 11, v4_ok = true}, .Timeout, 1, 0, 0, 0, 0},
+        {{v4_tick = 11}, .Timeout, 1, 0, 0, 0, 0},
+        {{v4_tick = 9, v6_tick = 10, v6_ok = true}, .Timeout, 1, 1, 0, 0, 0},
+        {{v4_tick = 9, v6_tick = 11}, .Timeout, 1, 1, 0, 0, 0},
 		{{v4_tick = 10, v4_ok = true}, .Timeout, 1, 0, 0, 0, 0},
 		{{v4_tick = 10}, .Timeout, 1, 0, 0, 0, 0},
 		{{v4_tick = 9, v6_tick = 11, v6_ok = true}, .Timeout, 1, 1, 0, 0, 0},
@@ -1693,6 +1713,39 @@ test_dial_dns_and_setup_respect_the_same_cutoff :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_dns_expiry_before_resolver_dispatch :: proc(t: ^testing.T) {
+ Script :: struct { ticks: [3]i64, samples, calls4, calls6, connects: int }
+ for ticks in ([?][3]i64{{10, 10, 10}, {11, 11, 11}, {9, 9, 10}}) {
+  s := Script{ticks = ticks}
+  target, err := parse_uri("https://example.test/", false)
+  testing.expect_value(t, err, Error.None)
+  _, result := dial_tcp(&target, 10, {user = &s, now = proc(u: rawptr) -> i64 {
+   s := (^Script)(u)
+   i := min(s.samples, 2)
+   s.samples += 1
+   return s.ticks[i]
+  }}, {
+   user = &s,
+   resolve4 = proc(u: rawptr, _: string) -> (net.Endpoint, net.Network_Error) {
+    (^Script)(u).calls4 += 1
+    return {}, net.Resolve_Error.Unable_To_Resolve
+   },
+   resolve6 = proc(u: rawptr, _: string) -> (net.Endpoint, net.Network_Error) {
+    (^Script)(u).calls6 += 1
+    return {}, net.Resolve_Error.Unable_To_Resolve
+   },
+   connect = proc(u: rawptr, _: net.Endpoint, _: i64) -> (net.TCP_Socket, Error) {
+    (^Script)(u).connects += 1
+    return {}, .Connect
+   },
+  })
+  testing.expect_value(t, result, Error.Timeout)
+  testing.expect_value(t, s.calls4, ticks[0] < 10 ? 1 : 0)
+  testing.expect(t, s.calls6 == 0 && s.connects == 0)
+ }
+}
+
+@(test)
 test_peer_wait_rejects_stale_socketpair_budget :: proc(t: ^testing.T) {
 	fds: [2]posix.FD
 	ok := posix.socketpair(.UNIX, .STREAM, posix.Protocol(0), &fds) == .OK
@@ -1753,6 +1806,10 @@ test_peer_trickle_verdict_requires_closure_and_pacing :: proc(t: ^testing.T) {
 	p.paced = 2
 	testing.expect(t, !peer_accepts(&p, Failure{err = .Socket_Io, phase = .Head}, .Head))
 	testing.expect(t, !peer_accepts(&p, failure, .Body))
+	trailer := Failure{err = .Timeout, phase = .Body, committed = 1}
+	testing.expect(t, peer_accepts(&p, trailer, .Body))
+	trailer.committed = 0
+	testing.expect(t, !peer_accepts(&p, trailer, .Body))
 }
 
 @(test)
@@ -2463,5 +2520,129 @@ test_builtin_initial_timeout_setup_matrix :: proc(t: ^testing.T) {
 			testing.expect_value(t, s.starts, outcome.returned < 10 && outcome.ok ? 1 : 0)
 			testing.expect_value(t, s.closes, 1)
 		}
+	}
+}
+
+@(test)
+test_builtin_request_expires_during_head_allocation :: proc(t: ^testing.T) {
+	Script :: struct { base: mem.Allocator, tick, expiry: i64, allocations, resolutions: int }
+ for expiry in ([]i64{10, 11}) {
+	s := Script{base = context.allocator, expiry = expiry}
+	allocator := mem.Allocator{data = &s, procedure = proc(
+		data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+		old: rawptr, old_size: int, loc := #caller_location,
+	) -> ([]byte, mem.Allocator_Error) {
+		s := (^Script)(data)
+		if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+			s.allocations += 1
+			s.tick = s.expiry
+		}
+		return s.base.procedure(s.base.data, mode, size, alignment, old, old_size, loc)
+	}}
+	req := new_request(.GET, "https://example.test/")
+	req.limits.request = 10
+	resp, fail := perform_at(req, net_dialer(), allocator,
+		{user = &s, now = proc(u: rawptr) -> i64 { return (^Script)(u).tick }}, {}, {
+			user = &s,
+			resolve4 = proc(u: rawptr, _: string) -> (net.Endpoint, net.Network_Error) {
+				(^Script)(u).resolutions += 1
+				return {}, nil
+			},
+		})
+	defer response_destroy(&resp)
+	testing.expect(t, s.allocations > 0 && s.resolutions == 0)
+	testing.expect_value(t, fail, Failure{err = .Timeout, phase = .Dial})
+ }
+}
+
+@(test)
+test_builtin_partially_spent_request_budget :: proc(t: ^testing.T) {
+	Script :: struct { t: ^testing.T, base: mem.Allocator, tick, cutoff: i64, allocations, closes, arms, samples: int, fd: posix.FD }
+	for connect in ([]i64{2, 20}) {
+		fds: [2]posix.FD
+		if !testing.expect(t, posix.socketpair(.UNIX, .STREAM, posix.Protocol(0), &fds) == .OK) { return }
+		defer posix.close(fds[1])
+		s := Script{t = t, base = context.allocator, tick = 100, fd = fds[0]}
+		allocator := mem.Allocator{data = &s, procedure = proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			s := (^Script)(data)
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed { s.allocations += 1; if s.arms == 0 { s.tick = 106 } }
+			return s.base.procedure(s.base.data, mode, size, alignment, old, old_size, loc)
+		}}
+		req := new_request(.GET, "http://127.0.0.1/")
+		req.allow_plain = true
+		req.limits.connect, req.limits.request, req.limits.idle = time.Duration(connect), 10, 100
+		resp, fail := perform_at(req, net_dialer(), allocator, {user = &s, now = proc(u: rawptr) -> i64 { s := (^Script)(u); if s.arms == 1 { s.samples += 1; if s.samples == 2 { s.tick = 110 } }; return s.tick }}, {}, {
+			user = &s,
+			connect = proc(u: rawptr, _: net.Endpoint, cutoff: i64) -> (net.TCP_Socket, Error) {
+				s := (^Script)(u); s.cutoff = cutoff; return net.TCP_Socket(s.fd), .None
+			},
+			connected_peer = proc(_: rawptr, _: net.TCP_Socket) -> bool { return true },
+			initial_timeout = proc(_: rawptr, _: ^Tcp_Conn, _: time.Duration) -> bool { return true },
+			start_thread = proc(_: rawptr, _: ^Guard) -> ^thread.Thread { return thread.create_and_start_with_data(nil, proc(_: rawptr) {}) },
+			after_handoff_arm = proc(u: rawptr, candidate: ^Conn) {
+				s := (^Script)(u); s.arms += 1
+				testing.expect_value(s.t, candidate.start.?, i64(100))
+				testing.expect_value(s.t, guard_snapshot(&(^Tcp_Conn)(candidate.user).guard), i64(110))
+			},
+			raw_close = proc(u: rawptr, c: ^Tcp_Conn) { (^Script)(u).closes += 1; net.close(c.sock) },
+		})
+		defer response_destroy(&resp)
+		testing.expect(t, s.allocations > 0 && s.arms == 1 && s.closes == 1)
+		testing.expect_value(t, s.cutoff, connect == 2 ? i64(108) : i64(110))
+		testing.expect_value(t, fail, Failure{err = .Timeout, phase = .Send})
+		testing.expect(t, resp.body == nil && resp.count == 0 && resp.head.status == 0)
+		buf: [1]u8
+		testing.expect_value(t, posix.recv(fds[1], raw_data(buf[:]), 1, {}), 0)
+	}
+}
+
+@(test)
+test_builtin_validation_precedes_expired_budget :: proc(t: ^testing.T) {
+	Script :: struct { base: mem.Allocator, tick: i64, allocations, resolutions, connects: int }
+	for bad_header in ([]bool{true, false}) {
+		s := Script{base = context.allocator}
+		a := mem.Allocator{data = &s, procedure = proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			s := (^Script)(data)
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed { s.allocations += 1; s.tick = 10; return nil, .Out_Of_Memory }
+			return s.base.procedure(s.base.data, mode, size, alignment, old, old_size, loc)
+		}}
+		req := new_request(.GET, "https://example.test/")
+		req.limits.request = 10
+		if bad_header { req.headers = []Field{{"X", "bad\r\nvalue"}} }
+		resp, fail := perform_at(req, net_dialer(), a, {user = &s, now = proc(u: rawptr) -> i64 { return (^Script)(u).tick }}, {}, {
+			user = &s,
+			resolve4 = proc(u: rawptr, _: string) -> (net.Endpoint, net.Network_Error) { (^Script)(u).resolutions += 1; return {}, nil },
+			connect = proc(u: rawptr, _: net.Endpoint, _: i64) -> (net.TCP_Socket, Error) { (^Script)(u).connects += 1; return {}, .Connect },
+		}, proc(u: rawptr) { (^Script)(u).tick = 10 })
+		defer response_destroy(&resp)
+		testing.expect_value(t, fail, Failure{err = bad_header ? .Invalid_Input : .Allocation, phase = .Validate})
+		testing.expect_value(t, s.tick, i64(10))
+		testing.expect(t, s.resolutions == 0 && s.connects == 0 && (bad_header || s.allocations > 0))
+	}
+}
+
+@(test)
+test_builtin_request_cutoff_overflow :: proc(t: ^testing.T) {
+	Script :: struct { base: mem.Allocator, tick, cutoff: i64, resolutions, connects: int }
+	for overflow in ([]bool{false, true}) {
+		s := Script{base = context.allocator, tick = max(i64) - 10}
+		a := mem.Allocator{data = &s, procedure = proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			s := (^Script)(data)
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed { s.tick = max(i64) - 4 }
+			return s.base.procedure(s.base.data, mode, size, alignment, old, old_size, loc)
+		}}
+		req := new_request(.GET, "https://example.test/")
+		req.limits.request = overflow ? 11 : 10
+		req.limits.connect = time.Duration(max(i64))
+		resp, fail := perform_at(req, net_dialer(), a, {user = &s, now = proc(u: rawptr) -> i64 { return (^Script)(u).tick }}, {}, {
+			user = &s,
+			resolve4 = proc(u: rawptr, _: string) -> (net.Endpoint, net.Network_Error) { s := (^Script)(u); s.resolutions += 1; return {}, nil },
+			connect = proc(u: rawptr, _: net.Endpoint, cutoff: i64) -> (net.TCP_Socket, Error) { s := (^Script)(u); s.connects += 1; s.cutoff = cutoff; return {}, .Connect },
+		})
+		defer response_destroy(&resp)
+		testing.expect_value(t, fail, Failure{err = overflow ? .Invalid_Input : .Connect, phase = .Dial})
+		testing.expect_value(t, s.resolutions, overflow ? 0 : 1)
+		testing.expect_value(t, s.connects, overflow ? 0 : 1)
+		if !overflow { testing.expect_value(t, s.cutoff, max(i64)) }
 	}
 }

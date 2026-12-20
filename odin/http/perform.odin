@@ -23,7 +23,7 @@ perform_with :: proc(
 }
 
 @(private)
-perform_at :: proc(req: Request, dialer: Dialer, allocator: mem.Allocator, clock: Request_Clock, writer: Positional_Writer = {}, hooks: Dial_Hooks = {}) -> (Response, Failure) {
+perform_at :: proc(req: Request, dialer: Dialer, allocator: mem.Allocator, clock: Request_Clock, writer: Positional_Writer = {}, hooks: Dial_Hooks = {}, before_head: proc(rawptr) = nil) -> (Response, Failure) {
 	entry := request_tick(clock)
 	// Dialers allocate their connection state from the caller's allocator.
 	// (TLS worker threads always use a thread-safe allocator instead.)
@@ -41,6 +41,7 @@ perform_at :: proc(req: Request, dialer: Dialer, allocator: mem.Allocator, clock
 		if e := validate_region(s, true); e != .None { return {}, Failure{err = e, phase = .Validate} }
 	case []u8:
 	}
+	if before_head != nil { before_head(clock.user) }
 	head_bytes, herr := build_request_head(r.method, &target, r.headers, body_len, allocator, r.auto_host)
 	if herr != .None { return {}, Failure{err = herr, phase = .Validate} }
 	defer delete(head_bytes, allocator)

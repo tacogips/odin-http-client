@@ -852,12 +852,13 @@ test_io_timeout_setup_arbitrates_before_dispatch :: proc(t: ^testing.T) {
 		f: Fake,
 		guard: Guard,
 		setup_count, blocked_at, reads, writes, callbacks: int,
-		outcome: enum { Timely, Equality, Claim },
+		outcome: enum { Timely, Equality, Claim, Arm_Claim },
+		arms: int,
 		setup_ok: bool,
 	}
 	head := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n"
 	for op in 1 ..= 3 {
-		for outcome in ([]type_of(Script{}.outcome){.Timely, .Equality, .Claim}) {
+		for outcome in ([]type_of(Script{}.outcome){.Timely, .Equality, .Claim, .Arm_Claim}) {
 			for setup_ok in ([]bool{false, true}) {
 				s := Script{
 					f = {pieces = {transmute([]u8)head, transmute([]u8)string("0\r\n\r\n")}, then = .Eof},
@@ -890,7 +891,14 @@ test_io_timeout_setup_arbitrates_before_dispatch :: proc(t: ^testing.T) {
 						},
 						close = proc(u: rawptr) { fake_close(&(^Script)(u).f) },
 						set_deadline = proc(u: rawptr, deadline: i64) {
-							guard_set_deadline(&(^Script)(u).guard, deadline)
+							s := (^Script)(u)
+							// Arms include the head switch and payload renewal; select
+							// the per-I/O arm by the number of completed setups.
+							if s.outcome == .Arm_Claim && s.setup_count == s.blocked_at - 1 && s.arms == (s.blocked_at == 3 ? 4 : s.blocked_at - 1) {
+								guard_cas(&s.guard, guard_snapshot(&s.guard), -1)
+							}
+							s.arms += 1
+							guard_set_deadline(&s.guard, deadline)
 						},
 						fired = proc(u: rawptr) -> bool { return guard_fired(&(^Script)(u).guard) },
 						set_timeout = proc(u: rawptr, _: time.Duration) -> bool {
@@ -899,7 +907,7 @@ test_io_timeout_setup_arbitrates_before_dispatch :: proc(t: ^testing.T) {
 							if s.setup_count != s.blocked_at { return true }
 							deadline := guard_snapshot(&s.guard)
 							switch s.outcome {
-							case .Timely:
+							case .Timely, .Arm_Claim:
 							case .Equality: s.f.clock = deadline
 							case .Claim: guard_cas(&s.guard, deadline, -1)
 							}
@@ -916,7 +924,7 @@ test_io_timeout_setup_arbitrates_before_dispatch :: proc(t: ^testing.T) {
 					testing.expect_value(t, s.reads, 2)
 					testing.expect_value(t, s.callbacks, 1)
 				} else {
-					testing.expect_value(t, s.setup_count, op)
+					testing.expect_value(t, s.setup_count, outcome == .Arm_Claim ? op - 1 : op)
 					testing.expect_value(t, s.writes, op > 1 ? 1 : 0)
 					testing.expect_value(t, s.reads, op == 3 ? 1 : 0)
 					testing.expect_value(t, s.callbacks, op == 3 ? 1 : 0)

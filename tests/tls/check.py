@@ -396,7 +396,7 @@ def test_stall_observer():
                 raise ssl.SSLWantReadError()
             error = ssl.SSLError()
             error.library = "SSL"
-            error.reason = "TLSV1_ALERT_INTERNAL_ERROR"
+            error.reason = "TLSV1_ALERT_INTERNAL_ERROR" if self.alert is True else self.alert
             raise error
 
     def exercise(record, expected, *, alert=False, keep_open=False, records=0):
@@ -411,7 +411,7 @@ def test_stall_observer():
             cutoff = time.monotonic_ns() + (20_000_000 if keep_open else 1_000_000_000)
             try:
                 collect_stall_close(right, probe, incoming, cutoff)
-            except AssertionError as error:
+            except (AssertionError, ssl.SSLError) as error:
                 if expected is None or expected not in str(error):
                     raise
             else:
@@ -428,6 +428,16 @@ def test_stall_observer():
     exercise(b"\x17\x03\x03\x00\x10", "invalid TLS record length")
     exercise(record, "unexpected complete TLS record", records=1)
     exercise(record, None, alert=True, records=1)
+    exercise(record, "", alert="TLSV1_ALERT_BAD_RECORD_MAC", records=1)
+    class FailedClient:
+        def wait(self, timeout):
+            return 1
+    try:
+        finish_client(FailedClient(), "stall", time.monotonic_ns() + 1_000_000_000)
+    except AssertionError as error:
+        assert "TLS probe failed" in str(error)
+    else:
+        raise AssertionError("accepted failed client after peer closure")
     exercise(record, "cutoff expired", alert=True, keep_open=True, records=1)
     exercise(record + b"x", "surplus after terminal TLS event", alert=True, records=1)
 
