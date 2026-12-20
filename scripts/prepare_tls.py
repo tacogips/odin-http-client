@@ -24,6 +24,47 @@ for op, args, err in [
 \t\ti += count
 """)
 files["tls_buffer.odin"] = buffer.encode()
+api = files["api.odin"].decode()
+entry = "close :: proc(socket: ^Socket, max_close_wait := 100 * time.Millisecond) {\n"
+wait = "\tok := sync.wait_with_timeout(&socket._state.done, max_close_wait)\n"
+if api.count(entry) != 1 or api.count(wait) != 1:
+    raise SystemExit("Review the Odin core TLS close grace period before building")
+api = api.replace(entry, entry + "\tclose_started := time.tick_now()\n")
+api = api.replace(wait, """\t ok := false
+\tfor {
+\t\tok = true
+\t\tfor worker in socket._state.workers {
+\t\t\tif worker != nil && !thread.is_done(worker) {ok = false}
+\t\t}
+\t\tif ok {break}
+\t\tremaining := max_close_wait - time.tick_since(close_started)
+\t\tif remaining <= 0 {break}
+\t\ttime.sleep(min(remaining, time.Millisecond))
+\t}
+""")
+old = """\t// Well, we waited, yeet the socket.
+\tnet.close(socket.fd)
+
+\tif !ok {
+\t\t// The threads did not terminate when we closed the channels,
+\t\t// so they must have been blocked on send/recv.  Now that the
+\t\t// socket got yeeted off to Narnia to chill with the Lion,
+\t\t// we can wait, because the threads will error out.
+\t\tsync.wait(&socket._state.done)
+\t}
+"""
+new = """\tif !ok {
+\t\t// Interrupt I/O while retaining ownership until both workers exit.
+\t\tnet.shutdown(socket.fd, .Both)
+\t\tsync.wait(&socket._state.done)
+\t}
+\tdestroy_workers(socket)
+\tnet.close(socket.fd)
+"""
+if api.count(old + "\tdestroy_workers(socket)\n") != 1:
+    raise SystemExit("Review the Odin core TLS close sequence before building")
+api = api.replace(old + "\tdestroy_workers(socket)\n", new)
+files["api.odin"] = api.encode()
 # A warmed checkout can be consumed by a read-only verification worker.
 # Compare the patched bytes on every run, including toolchain upgrades.
 changes = {}

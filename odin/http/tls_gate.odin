@@ -31,20 +31,31 @@ is_timeout_send :: proc(e: net.TCP_Send_Error) -> bool {
 tls_read :: proc(user: rawptr, buf: []u8) -> (int, Io_Status) {
 	c := (^Tls_Conn)(user)
 	n, err := tls.recv(&c.sock, buf)
+	status := tls_recv_status(n, err)
+	when #config(HTTP_TLS_STALL_FIXTURE, false) {
+		if n == 0 && c.tcp.hooks.fixture.read_end != nil {
+			c.tcp.hooks.fixture.read_end(c.tcp.hooks.user, status, guard_fired(&c.tcp.guard))
+		}
+	}
+	return n, status
+}
+
+@(private = "file")
+tls_recv_status :: proc(n: int, err: tls.Error) -> Io_Status {
 	// Delivered bytes win; a sticky error is reported by the next call.
-	if n > 0 { return n, .Ok }
+	if n > 0 { return .Ok }
 	if err != nil {
 		#partial switch e in err {
 		case tls.Protocol_Error:
 			// A close_notify is a clean end of stream. The caller decides
 			// whether that is a truncation.
-			if e == .Close_Notify { return 0, .Eof }
+			if e == .Close_Notify { return .Eof }
 		case net.TCP_Recv_Error:
-			if is_timeout_recv(e) { return 0, .Timeout }
+			if is_timeout_recv(e) { return .Timeout }
 		}
-		return 0, .Error
+		return .Error
 	}
-	return 0, .Error // nil error with no bytes for a nonempty buffer
+	return .Error // nil error with no bytes for a nonempty buffer
 }
 
 tls_write :: proc(user: rawptr, buf: []u8) -> (int, Io_Status) {
@@ -62,6 +73,13 @@ tls_write :: proc(user: rawptr, buf: []u8) -> (int, Io_Status) {
 
 tls_set_timeout :: proc(user: rawptr, d: time.Duration) -> bool {
 	c := (^Tls_Conn)(user)
+	when #config(HTTP_TLS_STALL_FIXTURE, false) {
+		margin := c.tcp.hooks.fixture.extra_receive_timeout
+		if margin > 0 {
+			if !tcp_set_timeout(c.tcp, d) { return false }
+			return net.set_option(c.tcp.sock, .Receive_Timeout, d + margin) == nil
+		}
+	}
 	return tcp_set_timeout(c.tcp, d)
 }
 
@@ -114,48 +132,50 @@ classify_tls :: proc(e: tls.Error) -> Error {
 	return .Tls_Protocol
 }
 
+@(private)
+Tls_Handshake_Proc :: proc(rawptr, ^Tls_Conn, ^Target, ^cert_store.Store) -> tls.Error
+
+@(private = "file")
+tls_client_handshake :: proc(_: rawptr, tc: ^Tls_Conn, t: ^Target, store: ^cert_store.Store) -> tls.Error {
+	// Workers share this allocator across threads.
+	return tls.client_handshake(
+		&tc.sock, tc.tcp.sock, t.host, store, HTTP11_ALPN[:], false, nil, runtime.heap_allocator(),
+	)
+}
+
 // Host verification uses the original host with the OS trust store (nil
 // store, verification on, no secret logger). No fallback on failure. On error
 // the TCP connection is closed and freed. `deadline` is monotonic ns.
 tls_wrap :: proc(c: ^Tcp_Conn, t: ^Target, store: ^cert_store.Store, deadline: i64) -> (Conn, Error) {
 	fail :: proc(c: ^Tcp_Conn, tc: ^Tls_Conn, e: Error) -> (Conn, Error) {
-		guard_stop(&c.guard)
-		net.close(c.sock)
-		a := c.allocator
-		free(c, a)
+		tcp_close(c)
 		free(tc, tc.allocator)
 		return {}, e
 	}
 	tc, aerr := new(Tls_Conn, context.allocator)
 	if aerr != nil {
-		guard_stop(&c.guard)
-		net.close(c.sock)
-		a := c.allocator
-		free(c, a)
+		tcp_close(c)
 		return {}, .Allocation
 	}
 	tc.tcp = c
 	tc.allocator = context.allocator
-	// The TLS worker threads share this allocator, so it must be thread safe
-	// regardless of what the caller passed to perform_with.
-	herr := tls.client_handshake(
-		&tc.sock,
-		c.sock,
-		t.host,
-		store,
-		HTTP11_ALPN[:],
-		false,
-		nil,
-		runtime.heap_allocator(),
-	)
+	if deadline_expired_or_claimed(&c.guard, deadline) {
+		return fail(c, tc, .Timeout)
+	}
+	handshake := c.hooks.handshake
+	if handshake == nil { handshake = tls_client_handshake }
+	herr := handshake(c.hooks.user, tc, t, store)
+	// Observe both arbitration inputs on every handshake outcome, including
+	// validation failures and equality at the deadline.
+	handshake_expired := deadline_expired_or_claimed(&c.guard, deadline)
 	if herr != nil {
 		e := classify_tls(herr)
-		if guard_fired(&c.guard) { e = .Timeout }
+		if e != .Tls_Validation && e != .Allocation && handshake_expired { e = .Timeout }
 		return fail(c, tc, e)
 	}
 	// The OS trust evaluation cannot be interrupted: recheck on return and
 	// fail closed before any application byte is sent.
-	expired := time.tick_now()._nsec >= deadline || guard_fired(&c.guard)
+	expired := handshake_expired
 	alpn_bad := tc.sock.alpn_protocol != .None && tc.sock.alpn_protocol != .Http_1_1
 	if expired || alpn_bad {
 		guard_stop(&c.guard)
@@ -174,6 +194,7 @@ tls_wrap :: proc(c: ^Tcp_Conn, t: ^Target, store: ^cert_store.Store, deadline: i
 		set_deadline = tls_set_deadline,
 		close        = tls_close,
 		fired        = tls_fired,
+		now          = proc(user: rawptr) -> i64 { return request_tick((^Tls_Conn)(user).tcp.guard.clock) },
 	}
 	return conn, .None
 }

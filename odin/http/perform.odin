@@ -1,5 +1,7 @@
 package http
 
+import "core:mem"
+
 // Opens one fresh connection to an authorized target. Injectable so tests can
 // count dials. The returned Conn owns the descriptor until `close`.
 Dialer :: struct {
@@ -17,6 +19,12 @@ perform_with :: proc(
 	resp: Response,
 	fail: Failure,
 ) {
+	return perform_at(req, dialer, allocator, {})
+}
+
+@(private)
+perform_at :: proc(req: Request, dialer: Dialer, allocator: mem.Allocator, clock: Request_Clock, writer: Positional_Writer = {}, hooks: Dial_Hooks = {}) -> (Response, Failure) {
+	entry := request_tick(clock)
 	// Dialers allocate their connection state from the caller's allocator.
 	// (TLS worker threads always use a thread-safe allocator instead.)
 	context.allocator = allocator
@@ -42,10 +50,17 @@ perform_with :: proc(
 	// request budget, which runs from the start of this call.
 	dial_limits := limits
 	dial_limits.connect = min(limits.connect, limits.request)
-	conn, derr, dphase := dialer.dial(dialer.user, &target, dial_limits)
+	conn: Conn
+	derr: Error
+	dphase: Phase
+	if dialer.dial == net_dial {
+		conn, derr, dphase = net_dial_at(dialer.user, &target, dial_limits, entry, clock, hooks)
+	} else {
+		conn, derr, dphase = dialer.dial(dialer.user, &target, dial_limits)
+	}
 	if derr != .None { return {}, Failure{err = derr, phase = dphase} }
 	defer if conn.close != nil { conn.close(conn.user) }
-	return exchange(&conn, &r, head_bytes, allocator)
+	return exchange(&conn, &r, head_bytes, allocator, writer)
 }
 
 // Default entry point using core:net and OS-trust TLS for HTTPS.

@@ -34,24 +34,36 @@ conn_now :: proc(c: ^Conn) -> i64 {
 // because a zero timeval would disable the timeout.
 @(private = "file")
 wait_budget :: proc(c: ^Conn, deadline: i64) -> Error {
+	if expired(c, deadline) { return .Timeout }
+	if c.set_deadline != nil { c.set_deadline(c.user, deadline) }
+	if expired(c, deadline) { return .Timeout }
 	rem := deadline - conn_now(c)
 	if rem <= 0 { return .Timeout }
-	if c.set_deadline != nil { c.set_deadline(c.user, deadline) }
 	if c.set_timeout != nil {
-		if !c.set_timeout(c.user, time.Duration(max(rem, i64(time.Microsecond)))) { return .Socket_Io }
+		if !c.set_timeout(c.user, time.Duration(max(rem, i64(time.Microsecond)))) {
+			if expired(c, deadline) { return .Timeout }
+			return .Socket_Io
+		}
 	}
+	if expired(c, deadline) { return .Timeout }
 	return .None
 }
 
 // A failed or closed stream after the deadline is a timeout, not an I/O error:
 // the guard interrupts blocked sockets with shutdown at the deadline.
-@(private = "file")
+@(private)
 expired :: proc(c: ^Conn, deadline: i64) -> bool {
-	if c.fired != nil && c.fired(c.user) { return true }
-	return conn_now(c) >= deadline
+	now := conn_now(c)
+	return expired_at(c, now, deadline)
 }
 
-@(private = "file")
+@(private)
+expired_at :: proc(c: ^Conn, now, deadline: i64) -> bool {
+	claimed := c.fired != nil && c.fired(c.user)
+	return now >= deadline || claimed
+}
+
+@(private)
 write_all :: proc(c: ^Conn, buf: []u8, deadline: i64) -> Error {
 	rest := buf
 	for len(rest) > 0 {
@@ -105,14 +117,30 @@ pread_full :: proc(r: File_Region, pos: u64, buf: []u8) -> bool {
 	return true
 }
 
+@(private)
+Positional_Writer :: struct {
+	user: rawptr,
+	write: proc(rawptr, posix.FD, []u8, posix.off_t) -> (int, posix.Errno),
+}
+
+@(private)
+write_at :: proc(_: rawptr, fd: posix.FD, buf: []u8, offset: posix.off_t) -> (int, posix.Errno) {
+	n := posix.pwrite(fd, raw_data(buf), uint(len(buf)), offset)
+	if n < 0 { return int(n), posix.errno() }
+	return int(n), posix.Errno(0)
+}
+
 // Writes all of `buf` at pos; returns bytes actually persisted.
 @(private = "file")
-pwrite_full :: proc(r: File_Region, pos: u64, buf: []u8) -> (written: int, ok: bool) {
+pwrite_full :: proc(r: File_Region, pos: u64, buf: []u8, writer: Positional_Writer) -> (written: int, ok: bool) {
+	write := writer.write
+	if write == nil { write = write_at }
 	for written < len(buf) {
-		n := posix.pwrite(posix.FD(r.fd), raw_data(buf[written:]), uint(len(buf[written:])), posix.off_t(r.offset + pos + u64(written)))
-		if n < 0 && posix.errno() == .EINTR { continue }
-		if n <= 0 { return written, false } // zero progress fails
-		written += int(n)
+		offset := posix.off_t(r.offset + pos + u64(written))
+		n, err := write(writer.user, posix.FD(r.fd), buf[written:], offset)
+		if n < 0 && err == .EINTR { continue }
+		if n <= 0 { return written, false }
+		written += n
 	}
 	return written, true
 }
@@ -158,6 +186,7 @@ exchange :: proc(
 	req: ^Request,
 	head_bytes: []u8,
 	allocator: mem.Allocator,
+	writer: Positional_Writer = {},
 ) -> (
 	resp: Response,
 	fail: Failure,
@@ -238,15 +267,17 @@ exchange :: proc(
 				status = dec.head.status
 				// A head that arrives after the request budget never reaches
 				// the caller's decision.
-				if expired(conn, req_deadline) { return {}, mk(.Timeout, phase, status, 0) }
-				dl, dok := deadline_add(conn_now(conn), limits.idle)
+				head_now := conn_now(conn)
+				if expired_at(conn, head_now, req_deadline) { return {}, mk(.Timeout, phase, status, 0) }
+				dl, dok := deadline_add(head_now, limits.idle)
 				if !dok { return {}, mk(.Invalid_Input, phase, status, 0) }
-				idle_deadline = dl
-				if conn.set_deadline != nil {conn.set_deadline(conn.user, dl)}
 				// The default policy and any caller decision share the same
 				// ceiling: the tighter of the two applies.
 				default_cap := limits.max_error
 				if status >= 200 && status < 300 { default_cap = limits.max_response }
+				if conn.set_deadline != nil {conn.set_deadline(conn.user, dl)}
+				if expired(conn, dl) { return {}, mk(.Timeout, phase, status, 0) }
+				idle_deadline = dl
 				if req.decide != nil {
 					decision = req.decide(req.user, &dec.head)
 				} else {
@@ -284,6 +315,7 @@ exchange :: proc(
 						return {}, mk(.Allocation, phase, status, 0)
 					}
 				}
+				if expired(conn, idle_deadline) { return {}, mk(.Timeout, phase, status, 0) }
 				phase = .Body
 				gated = true
 			case .Data:
@@ -301,7 +333,7 @@ exchange :: proc(
 						return {}, mk(e, phase, status, count)
 					}
 				case .File:
-					w, ok := pwrite_full(decision.region, count, payload)
+					w, ok := pwrite_full(decision.region, count, payload, writer)
 					count += u64(w)
 					if !ok { return {}, mk(.File_Io, phase, status, count) }
 					// A blocking file write cannot be interrupted: fail closed
@@ -317,10 +349,13 @@ exchange :: proc(
 				case:
 					return {}, mk(.Invalid_Input, phase, status, count)
 				}
-				dl, dok := deadline_add(conn_now(conn), limits.idle) // payload progress only
+				now := conn_now(conn)
+				if expired_at(conn, now, idle_deadline) { return {}, mk(.Timeout, phase, status, count) }
+				dl, dok := deadline_add(now, limits.idle) // payload progress only
 				if !dok { return {}, mk(.Invalid_Input, phase, status, count) }
-				idle_deadline = dl
 				if conn.set_deadline != nil {conn.set_deadline(conn.user, dl)}
+				if expired(conn, dl) { return {}, mk(.Timeout, phase, status, count) }
+				idle_deadline = dl
 			case .Complete:
 				// A trailing zero chunk or trailer terminator makes no payload
 				// progress and cannot turn an expired exchange into success.

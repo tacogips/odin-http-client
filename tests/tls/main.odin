@@ -20,9 +20,11 @@ main :: proc() {
 	case "garbage", "reset", "eof", "stall":
 		limits.connect = 500 * time.Millisecond
 		limits.request = 3 * time.Second
-	case "body-stall":
+	case "body-stall", "trailer-stall", "trailer-stall-kernel", "trailer-stall-guard":
 		limits.idle = 300 * time.Millisecond
 		limits.request = 5 * time.Second
+	case "trailer-close":
+		limits.idle = 3 * time.Second
 	}
 	req := http.Request{method = .GET, uri = target, headers = headers[:], limits = limits}
 	callbacks := 0
@@ -41,6 +43,21 @@ main :: proc() {
 			}
 		}
 	}
+	if mode == "trailer-close" || mode == "trailer-stall" || mode == "trailer-stall-kernel" || mode == "trailer-stall-guard" {
+		req.user = &callbacks
+		req.decide = proc(user: rawptr, h: ^http.Head) -> http.Decision {
+			assert(h.status == 200)
+			return {
+				action = .Stream, limit = 1, expected = 1,
+				stream = proc(user: rawptr, data: []u8) -> http.Stream_Action {
+					assert(string(data) == "A")
+					(^int)(user)^ += 1
+					return .Continue
+				},
+			}
+		}
+	}
+
 	trust: cert_store.Store
 	cert_store.init(&trust)
 	defer cert_store.destroy(&trust)
@@ -52,7 +69,18 @@ main :: proc() {
 	// "untrusted" exercises the production nil-store path (OS roots).
 	if mode != "untrusted" {dialer = http.net_dialer(&trust)}
 	started := time.tick_now()
-	response, failure := http.perform_with(req, dialer)
+	response: http.Response
+	failure: http.Failure
+	schedule_ok := true
+	when #config(HTTP_TLS_STALL_FIXTURE, false) {
+		if mode == "trailer-stall-kernel" || mode == "trailer-stall-guard" {
+			response, failure, schedule_ok = http.perform_tls_stall_fixture(req, dialer, mode == "trailer-stall-kernel")
+		} else {
+			response, failure = http.perform_with(req, dialer)
+		}
+	} else {
+		response, failure = http.perform_with(req, dialer)
+	}
 	elapsed := time.tick_since(started)
 	defer http.response_destroy(&response)
 	fmt.println(mode, failure.err, failure.phase)
@@ -75,6 +103,11 @@ main :: proc() {
 	case "truncated":
 		// close_notify before the declared length is a truncation.
 		ok = failure.err == .Truncated && failure.phase == .Body
+	case "trailer-close", "trailer-stall", "trailer-stall-kernel", "trailer-stall-guard":
+		want: http.Error = mode == "trailer-close" ? .Truncated : .Timeout
+		ok = schedule_ok && failure.err == want && failure.phase == .Body && failure.status == 200 &&
+			failure.committed == 1 && callbacks == 1 && response.body == nil && response.count == 0 &&
+			elapsed < 2 * time.Second && (mode == "trailer-close" || elapsed >= 200 * time.Millisecond)
 	case "body-stall":
 		ok = failure.err == .Timeout && failure.phase == .Body && elapsed < 5 * time.Second
 	}

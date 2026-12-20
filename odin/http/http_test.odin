@@ -4,8 +4,10 @@ import "core:fmt"
 import "core:net"
 import "core:strings"
 import "core:sys/posix"
+import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 
 // ---------------------------------------------------------------- numeric --
 
@@ -819,4 +821,188 @@ test_loopback_ipv4_fragmented :: proc(t: ^testing.T) {
 @(test)
 test_loopback_ipv6_chunked :: proc(t: ^testing.T) {
 	run_loopback(t, net.IP6_Loopback, "[::1]:%d", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n", 5)
+}
+
+@(test)
+test_deadline_guard_claim_precedes_publication :: proc(t: ^testing.T) {
+	for renew_first in ([]bool{false, true}) {
+		g: Guard
+		sync.atomic_store(&g.deadline, 10)
+		snapshot := sync.atomic_load(&g.deadline)
+		if renew_first {
+			guard_set_deadline(&g, 19)
+			testing.expect(t, !guard_cas(&g, snapshot, -1))
+			testing.expect(t, !guard_fired(&g))
+			testing.expect(t, guard_cas(&g, 19, -1))
+		} else {
+			guard_set_deadline(&g, 10)
+			testing.expect(t, guard_cas(&g, snapshot, -1))
+		}
+		testing.expect_value(t, sync.atomic_load(&g.fired), u32(0))
+		testing.expect(t, guard_fired(&g))
+		testing.expect(t, !guard_cas(&g, snapshot, 19))
+		guard_set_deadline(&g, 19)
+		testing.expect_value(t, sync.atomic_load(&g.deadline), i64(-1))
+	}
+}
+
+@(test)
+test_io_timeout_setup_arbitrates_before_dispatch :: proc(t: ^testing.T) {
+	Script :: struct {
+		f: Fake,
+		guard: Guard,
+		setup_count, blocked_at, reads, writes, callbacks: int,
+		outcome: enum { Timely, Equality, Claim },
+		setup_ok: bool,
+	}
+	head := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n"
+	for op in 1 ..= 3 {
+		for outcome in ([]type_of(Script{}.outcome){.Timely, .Equality, .Claim}) {
+			for setup_ok in ([]bool{false, true}) {
+				s := Script{
+					f = {pieces = {transmute([]u8)head, transmute([]u8)string("0\r\n\r\n")}, then = .Eof},
+					blocked_at = op, outcome = outcome, setup_ok = setup_ok,
+				}
+				defer delete(s.f.out)
+				req := plain_req()
+				req.limits.request = 10 * time.Microsecond
+				req.limits.idle = 10 * time.Microsecond
+				req.user = &s
+				req.decide = proc(_: rawptr, _: ^Head) -> Decision {
+					return {action = .Stream, limit = 1, stream = proc(user: rawptr, _: []u8) -> Stream_Action {
+						(^Script)(user).callbacks += 1
+						return .Continue
+					}}
+				}
+				resp, fail := perform_with(req, {user = &s, dial = proc(user: rawptr, _: ^Target, _: Limits) -> (Conn, Error, Phase) {
+					return {
+						user = user,
+						now = proc(u: rawptr) -> i64 { return (^Script)(u).f.clock },
+						read = proc(u: rawptr, buf: []u8) -> (int, Io_Status) {
+							s := (^Script)(u)
+							s.reads += 1
+							return fake_read(&s.f, buf)
+						},
+						write = proc(u: rawptr, buf: []u8) -> (int, Io_Status) {
+							s := (^Script)(u)
+							s.writes += 1
+							return fake_write(&s.f, buf)
+						},
+						close = proc(u: rawptr) { fake_close(&(^Script)(u).f) },
+						set_deadline = proc(u: rawptr, deadline: i64) {
+							guard_set_deadline(&(^Script)(u).guard, deadline)
+						},
+						fired = proc(u: rawptr) -> bool { return guard_fired(&(^Script)(u).guard) },
+						set_timeout = proc(u: rawptr, _: time.Duration) -> bool {
+							s := (^Script)(u)
+							s.setup_count += 1
+							if s.setup_count != s.blocked_at { return true }
+							deadline := guard_snapshot(&s.guard)
+							switch s.outcome {
+							case .Timely:
+							case .Equality: s.f.clock = deadline
+							case .Claim: guard_cas(&s.guard, deadline, -1)
+							}
+							return s.setup_ok
+						},
+					}, .None, .Dial
+				}})
+				defer response_destroy(&resp)
+				testing.expect_value(t, s.f.closes, 1)
+				if outcome == .Timely && setup_ok {
+					testing.expect_value(t, fail.err, Error.None)
+					testing.expect_value(t, resp.count, u64(1))
+					testing.expect_value(t, s.writes, 1)
+					testing.expect_value(t, s.reads, 2)
+					testing.expect_value(t, s.callbacks, 1)
+				} else {
+					testing.expect_value(t, s.setup_count, op)
+					testing.expect_value(t, s.writes, op > 1 ? 1 : 0)
+					testing.expect_value(t, s.reads, op == 3 ? 1 : 0)
+					testing.expect_value(t, s.callbacks, op == 3 ? 1 : 0)
+					testing.expect_value(t, fail, Failure{
+						err = outcome == .Timely ? .Socket_Io : .Timeout,
+						phase = op == 1 ? .Send : op == 2 ? .Head : .Body,
+						status = op == 3 ? 200 : 0,
+						committed = op == 3 ? 1 : 0,
+					})
+					testing.expect(t, resp.body == nil && resp.head.status == 0 && resp.count == 0)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+test_head_idle_arm_and_decision_precedence :: proc(t: ^testing.T) {
+	Outcome :: enum { Default, Accept, Reject, Nil_Stream, Over_Cap }
+	Case :: struct { arm, result: i64, claim: bool, decision: Outcome, err: Error, calls: int }
+	Script :: struct { f: Fake, guard: Guard, c: Case, decisions, reads: int }
+	for c in ([]Case{
+		{10, 10, false, .Reject, .Timeout, 0},
+		{11, 11, false, .Reject, .Timeout, 0},
+		{10, 10, false, .Default, .Timeout, 0},
+		{11, 11, false, .Default, .Timeout, 0},
+		{9, 9, true, .Reject, .Timeout, 0},
+		{9, 9, false, .Accept, .None, 1},
+		{9, 10, false, .Reject, .Head_Rejected, 1},
+		{9, 10, false, .Nil_Stream, .Invalid_Input, 1},
+		{9, 10, false, .Over_Cap, .Timeout, 1},
+		{9, 9, false, .Over_Cap, .Limit, 1},
+	}) {
+		wire := "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA"
+		s := Script{c = c, f = {pieces = {transmute([]u8)wire}, then = .Error}}
+		defer delete(s.f.out)
+		req := plain_req()
+		req.limits.request = 100
+		req.limits.idle = 10
+		req.user = &s
+		if c.decision != .Default {
+			req.decide = proc(user: rawptr, _: ^Head) -> Decision {
+				s := (^Script)(user)
+				s.decisions += 1
+				s.f.clock = s.c.result
+				switch s.c.decision {
+				case .Reject: return {action = .Reject}
+				case .Nil_Stream: return {action = .Stream, limit = 1}
+				case .Over_Cap: return {action = .Memory, expected = 2, limit = 1}
+				case .Accept, .Default: return {action = .Memory, expected = 1, limit = 1}
+				}
+				return {}
+			}
+		}
+		resp, fail := perform_with(req, {user = &s, dial = proc(user: rawptr, _: ^Target, _: Limits) -> (Conn, Error, Phase) {
+			return {
+				user = user,
+				now = proc(u: rawptr) -> i64 { return (^Script)(u).f.clock },
+				read = proc(u: rawptr, b: []u8) -> (int, Io_Status) {
+					s := (^Script)(u)
+					s.reads += 1
+					return fake_read(&s.f, b)
+				},
+				write = proc(u: rawptr, b: []u8) -> (int, Io_Status) { return fake_write(&(^Script)(u).f, b) },
+				close = proc(u: rawptr) { fake_close(&(^Script)(u).f) },
+				set_deadline = proc(u: rawptr, deadline: i64) {
+					s := (^Script)(u)
+					guard_set_deadline(&s.guard, deadline)
+					if deadline != 10 { return }
+					s.f.clock = s.c.arm
+					if s.c.claim { guard_cas(&s.guard, deadline, -1) }
+				},
+				fired = proc(u: rawptr) -> bool { return guard_fired(&(^Script)(u).guard) },
+			}, .None, .Dial
+		}})
+		defer response_destroy(&resp)
+		testing.expect_value(t, s.decisions, c.calls)
+		testing.expect_value(t, s.reads, 1)
+		testing.expect_value(t, s.f.closes, 1)
+		if c.err == .None {
+			testing.expect_value(t, fail.err, Error.None)
+			testing.expect_value(t, string(resp.body), "A")
+			testing.expect_value(t, resp.count, u64(1))
+		} else {
+			testing.expect_value(t, fail, Failure{err = c.err, phase = .Head, status = 200})
+			testing.expect(t, resp.body == nil && resp.head.status == 0 && resp.count == 0)
+		}
+	}
 }

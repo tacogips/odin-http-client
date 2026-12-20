@@ -492,3 +492,297 @@ theorem streamFold_stop_prefix_u64 (cap k : Nat) (suffix : List (Nat × StreamAc
   exact h.1
 
 end Http
+
+namespace Http
+
+def admit (now deadline : Nat) (ready claimed : Bool) : Bool :=
+  ready && !claimed && decide (now < deadline)
+
+theorem admit_iff (now deadline : Nat) (ready claimed : Bool) :
+    admit now deadline ready claimed = true ↔
+    ready = true ∧ claimed = false ∧ now < deadline := by
+  simp [admit, and_assoc]
+
+theorem external_cap (connect request : Nat) :
+    (request ≤ connect → min connect request = request) ∧
+    (connect ≤ request → min connect request = connect) := by
+  omega
+
+-- Apply to each DNS dispatch and return separately.
+theorem lookup_timeout (now k : Nat) (h : k ≤ now) :
+    admit now k true false = false := by
+  simp [admit, Nat.not_lt.mpr h]
+
+inductive GateResult where
+  | structural | timeout | admission | accepted
+  deriving DecidableEq
+
+def gateResult (valid early admitted finalOk : Bool) : GateResult :=
+  if !valid then .structural else if !early then .timeout
+  else if !admitted then .admission else if !finalOk then .timeout else .accepted
+
+theorem gate_priority (v e a f : Bool) :
+    gateResult false e a f = .structural ∧
+    gateResult true false a f = .timeout ∧
+    gateResult true true false f = .admission ∧
+    gateResult true true true false = .timeout ∧
+    (gateResult v e a f = .accepted ↔ (v && e && a && f) = true) := by
+  cases v <;> cases e <;> cases a <;> cases f <;> decide
+
+def renew (now old idle : Nat) (fired : Bool) : Option Nat :=
+  if fired = false ∧ now < old ∧ 0 < idle ∧ idle ≤ (2^63 - 1) - now
+  then some (now + idle) else none
+
+theorem renew_iff (now old idle next : Nat) (fired : Bool) :
+    renew now old idle fired = some next ↔
+    fired = false ∧ now < old ∧ 0 < idle ∧
+    next = now + idle ∧ next ≤ 2^63 - 1 := by
+  unfold renew
+  split
+  · rename_i h
+    rw [Option.some.injEq]
+    exact ⟨fun he => ⟨h.1, h.2.1, h.2.2.1, he.symm, by omega⟩,
+           fun he => he.2.2.2.1.symm⟩
+  · rename_i h
+    constructor
+    · intro he
+      contradiction
+    · intro he
+      exact False.elim (h ⟨he.1, he.2.1, he.2.2.1, by omega⟩)
+
+theorem meta_byte (cap used : Nat) (hc : cap ≤ U64_MAX) :
+    (used < cap → consume cap used 1 = some (used + 1) ∧ used + 1 ≤ U64_MAX) ∧
+    (cap ≤ used → consume cap used 1 = none) := by
+  constructor
+  · intro h
+    exact ⟨consume_fit _ _ _ (by omega), by omega⟩
+  · intro h
+    unfold consume
+    rw [ite_eq_right (by omega)]
+
+theorem poll_slice (rem : Nat) (h : 0 < rem) :
+    let ns := min rem 100000000
+    let ms := (ns + 999999) / 1000000
+    ns + 999999 ≤ 2^63 - 1 ∧ 1 ≤ ms ∧ ms ≤ 100 ∧
+    ns ≤ ms * 1000000 ∧ ms * 1000000 < ns + 1000000 := by
+  dsimp
+  omega
+
+theorem dial_cap (entry budget d c : Nat)
+    (h : d < entry + budget) (hc : 0 < c) :
+    let k := d + min c (entry + budget - d)
+    d < k ∧ k ≤ entry + budget ∧ k ≤ d + c := by
+  dsimp
+  omega
+
+inductive SetupResult where
+  | timeout | connect | ready
+  deriving DecidableEq
+
+def setupResult (before after k : Nat) (setupOk : Bool) : SetupResult :=
+  if k ≤ before ∨ k ≤ after then .timeout
+  else if setupOk then .ready else .connect
+
+theorem setup_priority (before after k : Nat) (setupOk : Bool) :
+    (setupResult before after k setupOk = .timeout ↔ k ≤ before ∨ k ≤ after) ∧
+    (setupResult before after k setupOk = .connect ↔
+      before < k ∧ after < k ∧ setupOk = false) ∧
+    (setupResult before after k setupOk = .ready ↔
+      before < k ∧ after < k ∧ setupOk = true) := by
+  by_cases b : k ≤ before <;> by_cases a : k ≤ after <;> cases setupOk <;>
+    simp [setupResult, b, a, Nat.not_le.mp]
+
+inductive FileResult where
+  | fileIo | timeout | renew
+  deriving DecidableEq
+
+def fileResult (committed written now old : Nat) (ok claimed : Bool) :
+    FileResult × Nat :=
+  (if !ok then .fileIo else if now ≥ old ∨ claimed = true then .timeout
+   else .renew, committed + written)
+
+theorem file_prefix_and_priority (c w slice cap now old : Nat) (ok claimed : Bool)
+    (writtenFits : w ≤ slice) (sliceFits : c + slice ≤ cap) :
+    (fileResult c w now old ok claimed).2 = c + w ∧
+    (fileResult c w now old ok claimed).2 ≤ cap ∧
+    ((fileResult c w now old ok claimed).1 = .fileIo ↔ ok = false) ∧
+    ((fileResult c w now old ok claimed).1 = .timeout ↔
+      ok = true ∧ (old ≤ now ∨ claimed = true)) ∧
+    ((fileResult c w now old ok claimed).1 = .renew ↔
+      ok = true ∧ now < old ∧ claimed = false) := by
+  have hcap : c + w ≤ cap := by omega
+  by_cases late : old ≤ now <;> cases ok <;> cases claimed <;>
+    simp [fileResult, hcap, late, Nat.not_le.mp]
+
+def handoffAdmit (before after k : Nat) (claimedBefore claimedAfter : Bool) : Bool :=
+  admit before k true claimedBefore && admit after k true claimedAfter
+
+theorem handoff_iff (before after k : Nat) (claimedBefore claimedAfter : Bool) :
+    handoffAdmit before after k claimedBefore claimedAfter = true ↔
+    (claimedBefore = false ∧ before < k) ∧
+    (claimedAfter = false ∧ after < k) := by
+  simp [handoffAdmit, admit_iff]
+
+theorem late_handoff (before after k r : Nat) (late : k ≤ after) (requestLive : after < r) :
+    handoffAdmit before after k false false = false ∧ admit after r true false = true := by
+  simp [handoffAdmit, admit, Nat.not_lt.mpr late, requestLive]
+
+end Http
+
+namespace Http
+
+theorem fixture_confirmed_prefix (sent n required wire : Nat)
+    (fit : n ≤ wire - sent) (start : sent ≤ wire) :
+    min sent required ≤ min (sent + n) required ∧
+    min (sent + n) required ≤ required ∧ sent + n ≤ wire := by
+  omega
+
+theorem fixture_prefix_complete (sent required : Nat) :
+    min sent required = required ↔ required ≤ sent := by
+  omega
+
+theorem fixture_retry_budget (before retry cutoff : Nat)
+    (progress : before < retry) (timely : retry < cutoff) :
+    0 < cutoff - retry ∧ cutoff - retry < cutoff - before := by
+  omega
+
+theorem fixture_poll_budget (now cutoff : Nat) :
+    let ms := min (cutoff - now) 100000000 / 1000000
+    ms ≤ 100 ∧ ms * 1000000 ≤ cutoff - now := by
+  omega
+
+theorem fixture_submillisecond_budget (now cutoff : Nat)
+    (left : cutoff - now < 1000000) :
+    min (cutoff - now) 100000000 / 1000000 = 0 := by
+  omega
+
+end Http
+
+namespace Http
+
+def fixturePace (now due cutoff : Nat) : Nat :=
+  min (due - now) (cutoff - now)
+
+theorem fixture_pace_bounds (now due cutoff : Nat) :
+    fixturePace now due cutoff ≤ due - now ∧
+    fixturePace now due cutoff ≤ cutoff - now := by
+  unfold fixturePace
+  omega
+
+theorem fixture_pace_cadence (now due cutoff : Nat) (fits : due ≤ cutoff) :
+    fixturePace now due cutoff = due - now := by
+  unfold fixturePace
+  omega
+
+theorem fixture_pace_wake (wake due cutoff : Nat) (expired : cutoff ≤ wake) :
+    decide (due ≤ wake ∧ wake < cutoff) = false := by
+  simp [Nat.not_lt_of_ge expired]
+
+theorem fixture_tls_select_budget (now cutoff : Nat) :
+    ((cutoff - now) / 1000) * 1000 ≤ cutoff - now := by
+  omega
+
+inductive FixtureWaitResult where
+  | matchingReady | empty | interrupted
+  deriving DecidableEq
+
+def fixtureTlsResume (entered finished cutoff : Nat) (result : FixtureWaitResult) : Prop :=
+  entered ≤ finished ∧ finished < cutoff ∧ result = .matchingReady
+
+theorem fixture_tls_retry_no_resume (entered finished cutoff : Nat)
+    (result : FixtureWaitResult) (retry : result = .empty ∨ result = .interrupted) :
+    ¬ fixtureTlsResume entered finished cutoff result := by
+  rcases retry with h | h <;> simp [h, fixtureTlsResume]
+
+theorem fixture_tls_resume_at_cutoff (entered cutoff : Nat) :
+    ¬ fixtureTlsResume entered cutoff cutoff .matchingReady := by
+  simp [fixtureTlsResume]
+
+end Http
+
+namespace Http
+
+def fixtureHoldOK (due wake cutoff ioCalls : Nat) : Prop :=
+  due ≤ wake ∧ wake < cutoff ∧ ioCalls = 0
+
+def fixturePacedByte (due dispatched finished cutoff count : Nat) : Prop :=
+  due ≤ dispatched ∧ dispatched ≤ finished ∧ finished < cutoff ∧ count = 1
+
+def fixtureTrickleOK (prefixComplete : Bool) (paced : Nat) (closure : Bool) : Prop :=
+  prefixComplete = true ∧ 2 ≤ paced ∧ closure = true
+
+theorem fixture_hold_rejects_equality (due cutoff ioCalls : Nat) :
+    ¬ fixtureHoldOK due cutoff cutoff ioCalls := by
+  simp [fixtureHoldOK]
+
+theorem fixture_paced_byte_rejects_early_or_late (due dispatched finished cutoff count : Nat)
+    (h : dispatched < due ∨ cutoff ≤ finished) :
+    ¬ fixturePacedByte due dispatched finished cutoff count := by
+  unfold fixturePacedByte
+  omega
+
+theorem fixture_trickle_needs_prefix_and_progress (prefixComplete closure : Bool) (paced : Nat)
+    (h : prefixComplete = false ∨ paced < 2) :
+    ¬ fixtureTrickleOK prefixComplete paced closure := by
+  intro verdict
+  rcases h with missing | short
+  · simp [fixtureTrickleOK, missing] at verdict
+  · exact Nat.not_le_of_gt short verdict.2.1
+
+end Http
+
+namespace Http
+
+def fixtureTrickleReceive (sent wire mandatory cutoff finished : Nat) (brokenPipe : Bool) : Prop :=
+  finished < cutoff ∧ (sent = wire ∨ (mandatory ≤ sent ∧ brokenPipe = true))
+
+theorem fixture_trickle_pending_mandatory_cannot_receive
+    (sent wire mandatory cutoff finished : Nat) (brokenPipe : Bool)
+    (short : sent < mandatory) (valid : mandatory ≤ wire) :
+    ¬ fixtureTrickleReceive sent wire mandatory cutoff finished brokenPipe := by
+  rintro ⟨_, exhausted | ⟨confirmed, _⟩⟩
+  · omega
+  · omega
+
+theorem fixture_trickle_pending_optional_requires_broken_pipe
+    (sent wire mandatory cutoff finished : Nat) (brokenPipe : Bool)
+    (pending : sent < wire)
+    (allowed : fixtureTrickleReceive sent wire mandatory cutoff finished brokenPipe) :
+    brokenPipe = true := by
+  rcases allowed with ⟨_, exhausted | ⟨_, pipe⟩⟩
+  · omega
+  · exact pipe
+
+theorem fixture_trickle_receive_entry_rejects_equality
+    (sent wire mandatory cutoff : Nat) (brokenPipe : Bool) :
+    ¬ fixtureTrickleReceive sent wire mandatory cutoff cutoff brokenPipe := by
+  simp [fixtureTrickleReceive]
+
+end Http
+
+namespace Http
+
+def fixturePaceWait (now due cutoff : Nat) : Nat :=
+  min (due - now) (cutoff - now)
+
+theorem fixture_short_wake_waits (now due cutoff : Nat)
+    (early : now < due) (timely : now < cutoff) :
+    0 < fixturePaceWait now due cutoff ∧
+    fixturePaceWait now due cutoff ≤ due - now ∧
+    fixturePaceWait now due cutoff ≤ cutoff - now := by
+  simp only [fixturePaceWait, Nat.min_def]
+  split <;> omega
+
+def fixturePaceReady (now due cutoff : Nat) : Prop :=
+  due ≤ now ∧ now < cutoff
+
+theorem fixture_short_wake_blocks_poll (now due cutoff : Nat) (early : now < due) :
+    ¬ fixturePaceReady now due cutoff := by
+  intro ready
+  exact Nat.not_le_of_gt early ready.1
+
+theorem fixture_pace_cutoff_blocks_poll (due cutoff : Nat) :
+    ¬ fixturePaceReady cutoff due cutoff := by
+  simp [fixturePaceReady]
+
+end Http

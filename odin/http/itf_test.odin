@@ -14,7 +14,7 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 
-@(private = "file")
+@(private)
 itf_int :: proc(v: json.Value) -> (n: int, ok: bool) {
 	#partial switch x in v {
 	case json.Integer:
@@ -31,7 +31,7 @@ itf_int :: proc(v: json.Value) -> (n: int, ok: bool) {
 	return 0, false
 }
 
-@(private = "file")
+@(private)
 itf_bool :: proc(v: json.Value) -> (b: bool, ok: bool) {
 	if x, is_bool := v.(json.Boolean); is_bool { return bool(x), true }
 	return false, false

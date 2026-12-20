@@ -353,8 +353,9 @@ feed_chunk_size :: proc(d: ^Decoder, input: []u8) -> (consumed: int, step: Step,
 	for i := 0; i < len(input); i += 1 {
 		b := input[i]
 		consumed = i + 1
-		d.meta_total += 1
-		if d.meta_total > d.meta_limit { return consumed, fail(d, .Limit), nil }
+		total, ok := consume(d.meta_limit, d.meta_total, 1)
+		if !ok { return consumed, fail(d, .Limit), nil }
+		d.meta_total = total
 		d.size_line += 1
 		if d.size_line > MAX_CHUNK_LINE { return consumed, fail(d, .Limit), nil }
 		if d.size_cr {
@@ -399,8 +400,9 @@ feed_chunk_crlf :: proc(d: ^Decoder, input: []u8) -> (consumed: int, step: Step,
 	for i := 0; i < len(input); i += 1 {
 		b := input[i]
 		consumed = i + 1
-		d.meta_total += 1
-		if d.meta_total > d.meta_limit { return consumed, fail(d, .Limit), nil }
+		total, ok := consume(d.meta_limit, d.meta_total, 1)
+		if !ok { return consumed, fail(d, .Limit), nil }
+		d.meta_total = total
 		want: u8 = d.crlf_pos == 0 ? '\r' : '\n'
 		if b != want { return consumed, fail(d, .Invalid_Framing), nil }
 		d.crlf_pos += 1

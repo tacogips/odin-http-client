@@ -408,3 +408,83 @@ test_custom_decision_cannot_exceed_default_caps :: proc(t: ^testing.T) {
 	testing.expect_value(t, fail2.err, Error.Limit)
 	response_destroy(&resp2)
 }
+
+@(test)
+test_file_write_timing_preserves_prefix_and_cursor :: proc(t: ^testing.T) {
+	name: cstring = ".raven/http/partial-write.bin"
+	fd := open_scratch(name)
+	testing.expect(t, fd >= 0)
+	if fd < 0 { return }
+	defer posix.unlink(name)
+	defer posix.close(fd)
+	for c in ([]struct{finish: i64, fail_write: bool}{{9, false}, {10, false}, {11, false}, {10, true}}) {
+		original := "0123456789"
+		testing.expect_value(t, int(posix.pwrite(fd, raw_data(original), uint(len(original)), 0)), len(original))
+		testing.expect_value(t, int(posix.lseek(fd, 2, .SET)), 2)
+		Script :: struct {
+			t: ^testing.T,
+			conn: ^Fake,
+			fd: posix.FD,
+			writes: int,
+			finish: i64,
+			fail_write: bool,
+		}
+		pieces := [][]u8{
+			transmute([]u8)string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nAB\r\n"),
+			transmute([]u8)string("1\r\nC\r\n0\r\n\r\n"),
+		}
+		f := Fake{pieces = pieces, then = .Error}
+		defer delete(f.out)
+		s := Script{t = t, conn = &f, fd = fd, finish = c.finish, fail_write = c.fail_write}
+		region := File_Region{fd = i32(fd), offset = 3, length = 3}
+		req := plain_req()
+		req.limits.idle = 10
+		req.user = &region
+		req.decide = proc(user: rawptr, _: ^Head) -> Decision {
+			return {action = .File, expected = 3, limit = 3, region = (^File_Region)(user)^}
+		}
+		resp, fail := perform_at(req, {user = &f, dial = fake_dial}, context.allocator, {}, {
+			user = &s,
+			write = proc(user: rawptr, fd: posix.FD, bytes: []u8, offset: posix.off_t) -> (int, posix.Errno) {
+				s := (^Script)(user)
+				s.writes += 1
+				testing.expect_value(s.t, fd, s.fd)
+				switch s.writes {
+				case 1, 2:
+					testing.expect_value(s.t, int(offset), 3)
+					testing.expect_value(s.t, string(bytes), "AB")
+					if s.writes == 1 { return -1, .EINTR }
+					return write_at(nil, fd, bytes[:1], offset)
+				case:
+					testing.expect_value(s.t, int(offset), s.writes == 3 ? 4 : 5)
+					testing.expect_value(s.t, string(bytes), s.writes == 3 ? "B" : "C")
+					if s.writes == 3 {
+						s.conn.clock = s.finish
+						if s.fail_write { return -1, .EIO }
+					}
+					return write_at(nil, fd, bytes, offset)
+				}
+			},
+		})
+		defer response_destroy(&resp)
+		if c.finish < 10 && !c.fail_write {
+			testing.expect_value(t, fail.err, Error.None)
+			testing.expect_value(t, resp.head.status, 200)
+			testing.expect_value(t, resp.count, u64(3))
+			testing.expect(t, s.writes == 4 && f.idx == 2 && f.armed_until == 19)
+		} else {
+			testing.expect_value(t, fail, Failure{
+				err = c.fail_write ? .File_Io : .Timeout, phase = .Body,
+				status = 200, committed = c.fail_write ? 1 : 2,
+			})
+			testing.expect(t, resp.body == nil && resp.count == 0 && resp.head.status == 0)
+			testing.expect(t, s.writes == 3 && f.idx == 1 && f.armed_until == 10)
+		}
+		testing.expect_value(t, f.closes, 1)
+		data: [10]u8
+		testing.expect_value(t, int(posix.pread(fd, raw_data(data[:]), len(data), 0)), len(data))
+		want := c.fail_write ? "012A456789" : c.finish < 10 ? "012ABC6789" : "012AB56789"
+		testing.expect_value(t, string(data[:]), want)
+		testing.expect_value(t, int(posix.lseek(fd, 0, .CUR)), 2)
+	}
+}

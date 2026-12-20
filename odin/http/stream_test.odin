@@ -744,3 +744,88 @@ test_stream_idle_before_first_delivery :: proc(t: ^testing.T) {
 		testing.expect(t, c.decides == 1 && c.calls == 0 && failure.committed == 0 && f.closes == 1)
 	}
 }
+
+// A satisfied payload length does not complete an unfinished trailer section.
+@(test)
+test_expected_payload_still_requires_complete_trailers :: proc(t: ^testing.T) {
+	wire := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n0\r\nX-T: unfinished"
+	for st in ([]Io_Status{.Eof, .Error, .Timeout}) {
+		f := Fake{pieces = [][]u8{bytes_of(wire)}, then = st}
+		c: Collect
+		req := stream_req(&c)
+		c.expected = u64(3)
+		resp, fail := run_fake(&f, req)
+		want := Error.Truncated
+		if st == .Error { want = .Socket_Io }
+		if st == .Timeout { want = .Timeout }
+		testing.expect_value(t, fail, Failure{err = want, phase = .Body, status = 200, committed = 3})
+		testing.expect_value(t, string(c.buf[:]), "hel")
+		testing.expect(t, resp.body == nil && resp.count == 0)
+		testing.expect_value(t, f.closes, 1)
+		response_destroy(&resp)
+		collect_destroy(&c)
+		delete(f.out)
+	}
+}
+
+@(test)
+test_incomplete_trailer_terminal_io_is_arbitrated_at_return :: proc(t: ^testing.T) {
+	Script :: struct {
+		f: Fake,
+		g: Guard,
+		finish: i64,
+		claim: bool,
+		status: Io_Status,
+		reads: int,
+	}
+	for c in ([]struct { status: Io_Status, finish: i64, claim: bool, err: Error }{
+		{.Ok, 9, false, .None},
+		{.Eof, 9, false, .Truncated},
+		{.Error, 9, false, .Socket_Io},
+		{.Timeout, 9, false, .Timeout},
+		{.Eof, 10, false, .Timeout},
+		{.Error, 10, false, .Timeout},
+		{.Eof, 9, true, .Timeout},
+		{.Error, 9, true, .Timeout},
+	}) {
+		wire := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\nX: ok\r\n\r"
+		s := Script{f = {pieces = {bytes_of(wire)}}, finish = c.finish, claim = c.claim, status = c.status}
+		defer delete(s.f.out)
+		sink: Collect
+		defer collect_destroy(&sink)
+		sink.expected = u64(1)
+		req := stream_req(&sink)
+		req.limits.idle = 10
+		resp, fail := perform_with(req, {user = &s, dial = proc(user: rawptr, _: ^Target, _: Limits) -> (Conn, Error, Phase) {
+			return {
+				user = user,
+				now = proc(u: rawptr) -> i64 { return (^Script)(u).f.clock },
+				set_deadline = proc(u: rawptr, d: i64) { guard_set_deadline(&(^Script)(u).g, d) },
+				fired = proc(u: rawptr) -> bool { return guard_fired(&(^Script)(u).g) },
+				write = proc(u: rawptr, b: []u8) -> (int, Io_Status) { return fake_write(&(^Script)(u).f, b) },
+				close = proc(u: rawptr) { fake_close(&(^Script)(u).f) },
+				read = proc(u: rawptr, b: []u8) -> (int, Io_Status) {
+					s := (^Script)(u)
+					s.reads += 1
+					if s.reads == 1 { return fake_read(&s.f, b) }
+					s.f.clock = s.finish
+					if s.claim { guard_cas(&s.g, guard_snapshot(&s.g), -1) }
+					if s.reads == 2 && s.status == .Ok { return copy(b, "\n"), .Ok }
+					return 0, s.status
+				},
+			}, .None, .Dial
+		}})
+		defer response_destroy(&resp)
+		testing.expect_value(t, s.reads, 2)
+		testing.expect_value(t, s.f.closes, 1)
+		testing.expect_value(t, sink.calls, 1)
+		testing.expect_value(t, string(sink.buf[:]), "A")
+		if c.err == .None {
+			testing.expect_value(t, fail.err, Error.None)
+			testing.expect_value(t, resp.count, u64(1))
+		} else {
+			testing.expect_value(t, fail, Failure{err = c.err, phase = .Body, status = 200, committed = 1})
+			testing.expect(t, resp.body == nil && resp.head.status == 0 && resp.count == 0)
+		}
+	}
+}
