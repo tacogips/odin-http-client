@@ -5,8 +5,17 @@ tacogips/soko commit 830f0dd4e4e5e1bbb898cd0fbeaface9924262ba. The
 historical Soko design and review live in `odin/http`.
 
 Import `http "vendor/odin-http-client/odin/http"` from the project root.
-Before compilation, run `python3 -B vendor/odin-http-client/scripts/prepare_tls.py`
-with the pinned Odin on PATH to prepare the guarded local copy of core TLS.
+Initialize the pinned Raven submodule and prepare TLS with the pinned Odin
+and Python 3.13.18. From the application checkout run
+
+```sh
+git -C vendor/odin-http-client submodule update --init vendor/raven
+mise exec python@3.13.18 -- python -B vendor/odin-http-client/scripts/prepare_tls.py
+```
+
+The script resolves the library's configured Raven output before preparing
+the guarded local copy of core TLS. A conflicting real directory must be
+reconciled before another build.
 The script checks both zero-progress loops and leaves the toolchain intact.
 No curl program, libcurl, Rust toolchain or shared OpenSSL library is needed
 by the client. The offline loopback test uses Python and OpenSSL to issue

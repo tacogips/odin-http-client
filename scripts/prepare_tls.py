@@ -4,11 +4,25 @@ Run from any directory. Leave the shared toolchain untouched. Fail closed
 on changes to either loop so the patch is reviewed on a toolchain upgrade.
 """
 from pathlib import Path
+import subprocess
+import sys
 from subprocess import check_output
 from tempfile import TemporaryDirectory
 
+checkout = Path(__file__).resolve().parents[1]
+# Establish Raven placement before any .raven access, for direct callers too.
+resolver = checkout / "vendor/raven/cli/build_paths.py"
+try:
+    placed = subprocess.run(
+        [sys.executable, "-IB", str(resolver), "--project", str(checkout)],
+        stdin=subprocess.DEVNULL, check=False)
+except OSError as error:
+    raise SystemExit(f"Raven output setup unavailable: {error}")
+if placed.returncode:
+    raise SystemExit(placed.returncode)
+
 source = Path(check_output(["odin", "root"], text=True).strip()) / "core/crypto/tls"
-target = Path(__file__).resolve().parents[1] / ".raven/tls"
+target = checkout / ".raven/tls"
 files = {p.name: p.read_bytes() for p in source.glob("*.odin")}
 buffer = files["tls_buffer.odin"].decode()
 for op, args, err in [
